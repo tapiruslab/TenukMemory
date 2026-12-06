@@ -27,6 +27,7 @@ import {
   tokenize,
 } from './embeddings';
 import { INITIAL_ENTERPRISE_REVISIONS } from './seedData';
+import { TapirusWasmStore } from './tapirusWasmStore';
 
 const IDB_NAME = 'tenuk_memory_local_v1';
 const IDB_STORE = 'state';
@@ -133,6 +134,8 @@ export class LocalMemoryEngine implements MemoryEngine {
   readonly mode = 'local' as const;
 
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private wasmStore = new TapirusWasmStore();
   private versions: BitemporalVersionRecord[] = [];
   // O(1) active document caches (avoid rescanning all versions on every query)
   private activeDocs: KnowledgeDocument[] = [];
@@ -151,23 +154,62 @@ export class LocalMemoryEngine implements MemoryEngine {
 
   async init(): Promise<void> {
     if (this.initialized) return;
-    const saved = await idbLoad();
-    if (saved && Array.isArray(saved.versions) && saved.versions.length > 0) {
-      this.versions = saved.versions;
-      this.cdcRecords = saved.cdcRecords ?? [];
-      this.latestLsn = saved.latestLsn ?? this.cdcRecords.length;
-      this.cdcGroups.clear();
-      for (const [k, v] of Object.entries(saved.cdcGroups ?? {})) {
-        this.cdcGroups.set(k, v);
-      }
-      this.ensureDefaultConsumerGroups();
-      this.rebuildIndexes();
-      this.initialized = true;
-      return;
-    }
+    if (this.initPromise) return this.initPromise;
 
-    await this.seedFreshWorkspace();
-    this.initialized = true;
+    this.initPromise = (async () => {
+      // 1. Boot real TapirusDB Rust WebAssembly engine (.tapir persisted in IndexedDB)
+      let wasmLoaded = false;
+      try {
+        const loaded = await this.wasmStore.open();
+        wasmLoaded = true;
+        if (loaded.versions.length > 0) {
+          this.versions = loaded.versions;
+          this.cdcRecords = loaded.cdcRecords;
+          this.latestLsn = loaded.latestLsn;
+          this.cdcGroups.clear();
+          for (const [k, v] of Object.entries(loaded.cdcGroups)) {
+            this.cdcGroups.set(k, v);
+          }
+          this.ensureDefaultConsumerGroups();
+          this.rebuildIndexes();
+          this.initialized = true;
+          return;
+        }
+      } catch (err) {
+        console.warn('[TenukMemory] TapirusDB WASM unavailable, falling back to JS IndexedDB:', err);
+      }
+
+      // 2. Seamless zero-data-loss migration from legacy IndexedDB store into .tapir WASM
+      const legacy = await idbLoad();
+      if (legacy && Array.isArray(legacy.versions) && legacy.versions.length > 0) {
+        this.versions = legacy.versions;
+        this.cdcRecords = legacy.cdcRecords ?? [];
+        this.latestLsn = legacy.latestLsn ?? this.cdcRecords.length;
+        this.cdcGroups.clear();
+        for (const [k, v] of Object.entries(legacy.cdcGroups ?? {})) {
+          this.cdcGroups.set(k, v);
+        }
+        this.ensureDefaultConsumerGroups();
+        this.rebuildIndexes();
+        if (wasmLoaded && this.wasmStore.isReady) {
+          await this.wasmStore.replaceAll(
+            this.versions,
+            this.cdcRecords,
+            Array.from(this.cdcGroups.values()),
+          );
+        }
+        this.initialized = true;
+        return;
+      }
+
+      // 3. Seed fresh enterprise corpus directly into TapirusDB WASM (.tapir)
+      await this.seedFreshWorkspace();
+      this.initialized = true;
+    })().finally(() => {
+      this.initPromise = null;
+    });
+
+    return this.initPromise;
   }
 
   private ensureDefaultConsumerGroups(): void {
@@ -205,7 +247,15 @@ export class LocalMemoryEngine implements MemoryEngine {
     if (audG) audG.lastAckedLsn = Math.max(0, this.latestLsn - 2);
 
     this.rebuildIndexes();
-    await this.persist();
+    if (this.wasmStore.isReady) {
+      await this.wasmStore.replaceAll(
+        this.versions,
+        this.cdcRecords,
+        Array.from(this.cdcGroups.values()),
+      );
+    } else {
+      await this.persist();
+    }
   }
 
   async resetDemoData(): Promise<void> {
@@ -213,6 +263,10 @@ export class LocalMemoryEngine implements MemoryEngine {
   }
 
   private async persist(): Promise<void> {
+    if (this.wasmStore.isReady) {
+      this.wasmStore.scheduleFlush();
+      return;
+    }
     const groupsObj: Record<string, CdcConsumerGroup> = {};
     for (const [k, v] of this.cdcGroups.entries()) {
       groupsObj[k] = v;
@@ -374,7 +428,9 @@ export class LocalMemoryEngine implements MemoryEngine {
     return {
       mode: 'local',
       connected: true,
-      serverVersion: 'Tenuk Local-First Engine (IndexedDB + Float32 Vector + Inverted CSR Graph)',
+      serverVersion: this.wasmStore.isReady
+        ? this.wasmStore.engineLabel
+        : 'Tenuk Local-First Engine (IndexedDB Fallback)',
       docCount,
       versionCount:
         tenant === 'all'
@@ -399,19 +455,39 @@ export class LocalMemoryEngine implements MemoryEngine {
 
   async upsertDocument(input: UpsertDocInput): Promise<BitemporalVersionRecord> {
     await this.init();
+    const prevChain = input.id?.trim() ? this.versionIndexByDoc.get(input.id.trim()) : undefined;
+    const prevCurrent = prevChain?.find((v) => v.sysTo >= BITEMPORAL_INFINITY_MS);
+    const prevVersionNum = prevCurrent?.version;
+
     const rec = this.applyUpsertInMemory(input, true);
+    const latestCdc = this.cdcRecords[this.cdcRecords.length - 1];
     this.ensureDefaultConsumerGroups();
+    const updatedGroups: CdcConsumerGroup[] = [];
     const vGroup = this.cdcGroups.get('tenuk-vector-indexer');
     if (vGroup) {
       vGroup.lastAckedLsn = this.latestLsn;
       vGroup.updatedAt = Date.now();
+      updatedGroups.push(vGroup);
     }
     const gGroup = this.cdcGroups.get('tenuk-graph-builder');
     if (gGroup) {
       gGroup.lastAckedLsn = this.latestLsn;
       gGroup.updatedAt = Date.now();
+      updatedGroups.push(gGroup);
     }
-    await this.persist();
+    if (this.wasmStore.isReady && latestCdc) {
+      this.wasmStore.recordVersionWrite({
+        rec,
+        closedPrevVersion:
+          prevVersionNum !== undefined
+            ? { docId: rec.docId, version: prevVersionNum, sysTo: rec.sysFrom }
+            : undefined,
+        cdc: latestCdc,
+        updatedGroups,
+      });
+    } else {
+      await this.persist();
+    }
     return rec;
   }
 
@@ -422,6 +498,7 @@ export class LocalMemoryEngine implements MemoryEngine {
     const current = chain.find((v) => v.sysTo >= BITEMPORAL_INFINITY_MS);
     if (!current || current.deleted) return;
 
+    const prevVersionNum = current.version;
     current.sysTo = now;
     const nextVer = chain.reduce((m, v) => Math.max(m, v.version), 0) + 1;
     const tombstone: BitemporalVersionRecord = {
@@ -442,7 +519,7 @@ export class LocalMemoryEngine implements MemoryEngine {
     this.versions.push(tombstone);
     chain.push(tombstone);
     this.latestLsn += 1;
-    this.cdcRecords.push({
+    const cdcRec: CdcRecord = {
       lsn: this.latestLsn,
       timestamp: now,
       collection: 'tenuk_docs',
@@ -450,9 +527,18 @@ export class LocalMemoryEngine implements MemoryEngine {
       docId: id,
       department: current.document.department,
       title: current.document.title,
-    });
+    };
+    this.cdcRecords.push(cdcRec);
     this.rebuildIndexes();
-    await this.persist();
+    if (this.wasmStore.isReady) {
+      this.wasmStore.recordVersionWrite({
+        rec: tombstone,
+        closedPrevVersion: { docId: id, version: prevVersionNum, sysTo: now },
+        cdc: cdcRec,
+      });
+    } else {
+      await this.persist();
+    }
   }
 
   async getHistory(docId: string): Promise<BitemporalVersionRecord[]> {
@@ -472,19 +558,31 @@ export class LocalMemoryEngine implements MemoryEngine {
     const tenant = query.tenant ?? 'all';
 
     const byDoc = new Map<string, BitemporalVersionRecord>();
-    for (let i = 0; i < this.versions.length; i++) {
-      const v = this.versions[i];
-      if (!query.includeDeleted && v.deleted) continue;
-      if (tenant !== 'all' && v.document.department !== tenant) continue;
+    const candidates = this.wasmStore.isReady
+      ? this.wasmStore.queryBitemporalSql({
+          sysTs,
+          validTs,
+          infinityMs: BITEMPORAL_INFINITY_MS,
+          includeDeleted: Boolean(query.includeDeleted),
+          tenant,
+        })
+      : this.versions;
 
-      if (sysTs !== null) {
-        if (!(v.sysFrom <= sysTs && sysTs < v.sysTo)) continue;
-      } else if (validTs === null && v.sysTo < BITEMPORAL_INFINITY_MS) {
-        continue;
-      }
+    for (let i = 0; i < candidates.length; i++) {
+      const v = candidates[i];
+      if (!this.wasmStore.isReady) {
+        if (!query.includeDeleted && v.deleted) continue;
+        if (tenant !== 'all' && v.document.department !== tenant) continue;
 
-      if (validTs !== null) {
-        if (!(v.validFrom <= validTs && validTs <= v.validTo)) continue;
+        if (sysTs !== null) {
+          if (!(v.sysFrom <= sysTs && sysTs < v.sysTo)) continue;
+        } else if (validTs === null && v.sysTo < BITEMPORAL_INFINITY_MS) {
+          continue;
+        }
+
+        if (validTs !== null) {
+          if (!(v.validFrom <= validTs && validTs <= v.validTo)) continue;
+        }
       }
 
       const existing = byDoc.get(v.docId);
@@ -971,7 +1069,11 @@ export class LocalMemoryEngine implements MemoryEngine {
     state.lag = Math.max(0, this.latestLsn - ackedLsn);
     state.updatedAt = Date.now();
     this.cdcGroups.set(group, state);
-    await this.persist();
+    if (this.wasmStore.isReady) {
+      this.wasmStore.saveConsumerGroup(state);
+    } else {
+      await this.persist();
+    }
     return { polled, ackedLsn, lag: state.lag };
   }
 
@@ -990,13 +1092,15 @@ export class LocalMemoryEngine implements MemoryEngine {
     const systems = ['SYS:TapisaurusDB', 'SYS:Cipanion', 'SYS:TenukERP', 'SYS:CloudflareWorkers'];
     const batchTag = Date.now().toString(36);
     let computeMs = 0;
+    let pendingVersions: BitemporalVersionRecord[] = [];
+    let pendingCdc: CdcRecord[] = [];
 
     for (let i = 0; i < count; i++) {
       const t0 = performance.now();
       const author = authors[i % authors.length];
       const project = projects[i % projects.length];
       const system = systems[i % systems.length];
-      this.applyUpsertInMemory(
+      const rec = this.applyUpsertInMemory(
         {
           id: `bench-${batchTag}-${i}`,
           title: `Operational Telemetry & Architecture Memo #${i + 1}`,
@@ -1010,17 +1114,34 @@ export class LocalMemoryEngine implements MemoryEngine {
         },
         true,
       );
-      const dt = performance.now() - t0;
-      latencies[i] = dt;
-      computeMs += dt;
+      if (this.wasmStore.isReady) {
+        pendingVersions.push(rec);
+        pendingCdc.push(this.cdcRecords[this.cdcRecords.length - 1]);
+      }
 
-      // Yield every 200 docs so the browser UI stays completely smooth & never freezes
-      if ((i + 1) % 200 === 0) {
+      // Commit real Rust TapirusWasm SQL transaction every 200 docs and yield to main thread
+      if ((i + 1) % 200 === 0 || i + 1 === count) {
+        if (this.wasmStore.isReady && pendingVersions.length > 0) {
+          this.wasmStore.recordBatchInsert(pendingVersions, pendingCdc);
+          pendingVersions = [];
+          pendingCdc = [];
+        }
+        const dt = performance.now() - t0;
+        latencies[i] = dt;
+        computeMs += dt;
         await yieldToMainThread();
+      } else {
+        const dt = performance.now() - t0;
+        latencies[i] = dt;
+        computeMs += dt;
       }
     }
 
-    await this.persist();
+    if (this.wasmStore.isReady) {
+      await this.wasmStore.flushNow();
+    } else {
+      await this.persist();
+    }
     latencies.sort((a, b) => a - b);
 
     return {
@@ -1067,7 +1188,35 @@ export class LocalMemoryEngine implements MemoryEngine {
     }
     this.ensureDefaultConsumerGroups();
     this.rebuildIndexes();
-    await this.persist();
+    if (this.wasmStore.isReady) {
+      await this.wasmStore.replaceAll(
+        this.versions,
+        this.cdcRecords,
+        Array.from(this.cdcGroups.values()),
+      );
+    } else {
+      await this.persist();
+    }
+    return this.activeDocs.length;
+  }
+
+  async exportTapirBinary(): Promise<Uint8Array> {
+    await this.init();
+    return this.wasmStore.exportTapirBinary();
+  }
+
+  async importTapirBinary(bytes: Uint8Array): Promise<number> {
+    await this.init();
+    const loaded = await this.wasmStore.importTapirBinary(bytes);
+    this.versions = loaded.versions;
+    this.cdcRecords = loaded.cdcRecords;
+    this.latestLsn = loaded.latestLsn;
+    this.cdcGroups.clear();
+    for (const [k, v] of Object.entries(loaded.cdcGroups)) {
+      this.cdcGroups.set(k, v);
+    }
+    this.ensureDefaultConsumerGroups();
+    this.rebuildIndexes();
     return this.activeDocs.length;
   }
 }

@@ -113,6 +113,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSnapMsg('Exported portable .tenuk.json snapshot.');
   };
 
+  const handleExportTapir = async () => {
+    if (!engine.exportTapirBinary) return;
+    try {
+      const bytes = await engine.exportTapirBinary();
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy.buffer], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `tenuk-memory-${new Date().toISOString().slice(0, 10)}.tapir`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setSnapMsg(
+        `Exported native TapirusDB .tapir database (${Math.max(1, Math.round(bytes.byteLength / 1024))} KB) — opens directly in Tapirus Studio & CLI.`,
+      );
+    } catch (err) {
+      setSnapMsg(err instanceof Error ? err.message : '.tapir export failed.');
+    }
+  };
+
+  const handleImportTapir = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !engine.importTapirBinary) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const count = await engine.importTapirBinary(new Uint8Array(buf));
+      onDataChanged();
+      setSnapMsg(`Mounted native .tapir database (${count} active documents loaded into TapirusDB WASM).`);
+    } catch (err) {
+      setSnapMsg(err instanceof Error ? err.message : 'Invalid .tapir file.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !engine.importSnapshot) return;
@@ -120,9 +156,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const text = await file.text();
       const count = await engine.importSnapshot(text);
       onDataChanged();
-      setSnapMsg(`Imported ${count} documents into Local-First Engine.`);
+      setSnapMsg(`Imported ${count} documents into TapirusDB WASM (.tapir).`);
     } catch (err) {
       setSnapMsg(err instanceof Error ? err.message : 'Import failed.');
+    } finally {
+      e.target.value = '';
     }
   };
 
@@ -150,13 +188,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             [
               {
                 id: 'local' as EngineMode,
-                title: 'Local-First Browser Engine (RM0 · 24/7)',
-                desc: 'Persistent IndexedDB store with full SQL:2011 Bitemporal, Vector, CSR Graph & CDC. Runs 100% in your browser.',
+                title: 'TapirusDB Rust WASM (Local-First · RM0 · 24/7)',
+                desc: 'Real embedded Rust TapirusDB running inside your browser/phone, persisting a portable .tapir database with SQL:2011 Bitemporal, Vector, CSR Graph & CDC.',
               },
               {
                 id: 'tapisaurus' as EngineMode,
-                title: 'Live TapisaurusDB v0.5.0 Server',
-                desc: 'Connect directly to your local Rust server (:27018), Oracle Always Free VPS, or Cloudflare Tunnel URL.',
+                title: 'Live TapisaurusDB Server (PC / Tunnel / VPS)',
+                desc: 'Connect directly to your Rust TapisaurusDB server (:27018), Cloudflare Tunnel URL (for phones), or 24/7 Oracle Always Free VPS.',
               },
             ] as const
           ).map((opt) => (
@@ -252,6 +290,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {dbProbe.msg}
             </span>
           )}
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11px] text-slate-600 space-y-1">
+          <div className="font-semibold text-slate-800">
+            Connect Phone or Remote Browser to Your PC&apos;s TapisaurusDB (RM0 Tunnel):
+          </div>
+          <code className="block font-mono text-[11px] text-teal-800 bg-white border border-slate-200 rounded px-2 py-1">
+            cloudflared tunnel --url http://127.0.0.1:27018
+          </code>
+          <div>
+            Paste the generated <code className="font-mono">https://*.trycloudflare.com</code> (or custom{' '}
+            <code className="font-mono">https://db.tapirusdb.com</code>) URL into <strong>TapisaurusDB Base URL</strong> above and click <strong>Sign In &amp; Connect Live</strong>.
+          </div>
         </div>
       </section>
 
@@ -438,6 +489,23 @@ cloudflared tunnel --url http://127.0.0.1:11434`}
           <span>3. Local Workspace Snapshots</span>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
+          {engine.exportTapirBinary && (
+            <button
+              type="button"
+              onClick={() => void handleExportTapir()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+            >
+              <DownloadSimple size={15} weight="bold" />
+              Export .tapir Binary
+            </button>
+          )}
+          {engine.importTapirBinary && (
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-900 hover:bg-teal-100 cursor-pointer">
+              <UploadSimple size={15} weight="bold" />
+              Import .tapir
+              <input type="file" accept=".tapir" onChange={(e) => void handleImportTapir(e)} className="hidden" />
+            </label>
+          )}
           {engine.exportSnapshot && (
             <button
               type="button"
@@ -451,7 +519,7 @@ cloudflared tunnel --url http://127.0.0.1:11434`}
           {engine.importSnapshot && (
             <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
               <UploadSimple size={15} />
-              Import Snapshot
+              Import JSON
               <input type="file" accept=".json" onChange={(e) => void handleImport(e)} className="hidden" />
             </label>
           )}

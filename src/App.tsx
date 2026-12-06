@@ -230,7 +230,7 @@ export const App: React.FC = () => {
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
               <Database size={13} className="text-teal-600" />
-              {settings.mode === 'tapisaurus' ? 'TapisaurusDB Live' : 'Local-First Engine'}
+              {settings.mode === 'tapisaurus' ? 'TapisaurusDB Live' : 'TapirusDB WASM'}
             </span>
             <span
               className={`h-2 w-2 rounded-full ${
@@ -251,11 +251,16 @@ export const App: React.FC = () => {
         {/* Top Context Bar */}
         <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 backdrop-blur-xs px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-slate-700">
+            <span
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-slate-700"
+              title={stats?.serverVersion ?? ''}
+            >
               <Database size={13} className="text-teal-600" />
               {settings.mode === 'tapisaurus'
                 ? `TapisaurusDB (${settings.tapisaurusUrl.replace(/^https?:\/\//, '')})`
-                : 'Local-First (Browser IndexedDB)'}
+                : stats?.serverVersion?.startsWith('TapirusDB')
+                  ? stats.serverVersion
+                  : 'TapirusDB WASM (Local .tapir)'}
             </span>
 
             <button

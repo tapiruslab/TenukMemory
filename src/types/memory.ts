@@ -210,6 +210,8 @@ export interface MemoryEngine {
   }>;
   exportSnapshot?(): Promise<string>;
   importSnapshot?(json: string): Promise<number>;
+  exportTapirBinary?(): Promise<Uint8Array>;
+  importTapirBinary?(bytes: Uint8Array): Promise<number>;
   resetDemoData?(): Promise<void>;
 }
 
