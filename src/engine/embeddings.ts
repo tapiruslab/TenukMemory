@@ -45,12 +45,22 @@ export function tokenize(text: string): string[] {
     .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
 }
 
-/**
- * Deterministic 128-dim L2-normalized semantic projection vector.
- * Combines word unigrams, bilingual synonym expansion, word bigrams, and character trigrams
- * so vector similarity runs in <0.1ms locally AND matches TapisaurusDB HNSW 128-dim indexes.
- */
-export function computeLocalEmbedding(text: string, dim = EMBEDDING_DIM): number[] {
+export function expandQueryTokens(query: string): Array<{ token: string; weight: number }> {
+  const base = tokenize(query);
+  const weights = new Map<string, number>();
+  for (const t of base) {
+    weights.set(t, Math.max(weights.get(t) ?? 0, 1.0));
+    const syns = SEMANTIC_SYNONYMS[t];
+    if (syns) {
+      for (const s of syns) {
+        weights.set(s, Math.max(weights.get(s) ?? 0, 0.7));
+      }
+    }
+  }
+  return Array.from(weights.entries()).map(([token, weight]) => ({ token, weight }));
+}
+
+export function computeLocalEmbeddingF32(text: string, dim = EMBEDDING_DIM): Float32Array {
   const vec = new Float32Array(dim);
   const tokens = tokenize(text);
 
@@ -69,7 +79,6 @@ export function computeLocalEmbedding(text: string, dim = EMBEDDING_DIM): number
     const tok = tokens[i];
     addFeature(`w:${tok}`, 1.4);
 
-    // Synonym expansion for strong cross-lingual recall (EN <-> BM)
     const syns = SEMANTIC_SYNONYMS[tok];
     if (syns) {
       for (const s of syns) {
@@ -77,12 +86,10 @@ export function computeLocalEmbedding(text: string, dim = EMBEDDING_DIM): number
       }
     }
 
-    // Word bigram
     if (i + 1 < tokens.length) {
       addFeature(`b:${tok}_${tokens[i + 1]}`, 0.9);
     }
 
-    // Char trigrams for typo tolerance and morphology
     if (tok.length >= 4) {
       for (let j = 0; j <= tok.length - 3; j++) {
         addFeature(`c:${tok.slice(j, j + 3)}`, 0.22);
@@ -94,10 +101,32 @@ export function computeLocalEmbedding(text: string, dim = EMBEDDING_DIM): number
   for (let i = 0; i < dim; i++) {
     normSq += vec[i] * vec[i];
   }
-  const norm = Math.sqrt(normSq) || 1;
+  const invNorm = 1 / (Math.sqrt(normSq) || 1);
+  for (let i = 0; i < dim; i++) {
+    vec[i] *= invNorm;
+  }
+  return vec;
+}
+
+export function dotProductF32(a: Float32Array, b: Float32Array): number {
+  const len = a.length;
+  let dot = 0;
+  for (let i = 0; i < len; i++) {
+    dot += a[i] * b[i];
+  }
+  return dot;
+}
+
+/**
+ * Deterministic 128-dim L2-normalized semantic projection vector.
+ * Combines word unigrams, bilingual synonym expansion, word bigrams, and character trigrams
+ * so vector similarity runs in <0.1ms locally AND matches TapisaurusDB HNSW 128-dim indexes.
+ */
+export function computeLocalEmbedding(text: string, dim = EMBEDDING_DIM): number[] {
+  const f32 = computeLocalEmbeddingF32(text, dim);
   const out = new Array<number>(dim);
   for (let i = 0; i < dim; i++) {
-    out[i] = Number((vec[i] / norm).toFixed(6));
+    out[i] = Number(f32[i].toFixed(6));
   }
   return out;
 }

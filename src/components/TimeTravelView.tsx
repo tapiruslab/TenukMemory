@@ -15,6 +15,7 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({ engine, settings
   const [includeDeleted, setIncludeDeleted] = useState(true);
 
   const [versions, setVersions] = useState<BitemporalVersionRecord[]>([]);
+  const [visibleCount, setVisibleCount] = useState(60);
   const [sqlPreview, setSqlPreview] = useState('');
   const [elapsedMs, setElapsedMs] = useState(0);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
@@ -182,7 +183,7 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({ engine, settings
             Matched Slice Snapshot ({versions.length})
           </div>
           <div className="divide-y divide-slate-100 max-h-[520px] overflow-y-auto">
-            {versions.map((ver) => {
+            {versions.slice(0, visibleCount).map((ver) => {
               const active = ver.docId === selectedDocId;
               return (
                 <button
@@ -213,6 +214,15 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({ engine, settings
                 </button>
               );
             })}
+            {versions.length > visibleCount && (
+              <button
+                type="button"
+                onClick={() => setVisibleCount((n) => n + 80)}
+                className="w-full py-2.5 text-center text-xs font-semibold text-teal-700 hover:bg-teal-50/70 transition-colors cursor-pointer"
+              >
+                Show 80 more ({versions.length - visibleCount} remaining)
+              </button>
+            )}
             {versions.length === 0 && (
               <div className="p-6 text-center text-xs text-slate-500">
                 No document versions existed in this 2D temporal slice.

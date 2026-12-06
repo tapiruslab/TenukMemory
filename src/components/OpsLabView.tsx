@@ -59,6 +59,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
   const [ingestSize, setIngestSize] = useState(250);
   const [queryCount, setQueryCount] = useState(100);
   const [running, setRunning] = useState<string | null>(null);
+  const [queryProgress, setQueryProgress] = useState<number>(0);
 
   const [ingestRes, setIngestRes] = useState<IngestBenchResult | null>(null);
   const [queryRes, setQueryRes] = useState<QueryBenchResult | null>(null);
@@ -101,6 +102,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
 
   const runQueryBench = async () => {
     setRunning('query');
+    setQueryProgress(0);
     try {
       const prompts = [
         'travel mileage reimbursement policy approval',
@@ -110,7 +112,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
         'soc2 multi-tenant rls keyring encryption',
       ];
       const latencies: number[] = [];
-      const tStart = performance.now();
+      let computeMs = 0;
       for (let i = 0; i < queryCount; i++) {
         const t0 = performance.now();
         await engine.graphRagSearch({
@@ -119,14 +121,20 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
           topK: 5,
           maxHops: 2,
         });
-        latencies.push(performance.now() - t0);
+        const dt = performance.now() - t0;
+        latencies.push(dt);
+        computeMs += dt;
+        // Yield every 20 queries so browser stays 60fps responsive and shows live progress
+        if ((i + 1) % 20 === 0 || i + 1 === queryCount) {
+          setQueryProgress(i + 1);
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
-      const elapsedMs = performance.now() - tStart;
       latencies.sort((a, b) => a - b);
       setQueryRes({
         queries: queryCount,
-        elapsedMs: Number(elapsedMs.toFixed(2)),
-        qps: Number(((queryCount / Math.max(elapsedMs, 0.01)) * 1000).toFixed(1)),
+        elapsedMs: Number(computeMs.toFixed(2)),
+        qps: Number(((queryCount / Math.max(computeMs, 0.01)) * 1000).toFixed(1)),
         p50Ms: Number(percentile(latencies, 50).toFixed(3)),
         p95Ms: Number(percentile(latencies, 95).toFixed(3)),
         p99Ms: Number(percentile(latencies, 99).toFixed(3)),
@@ -184,7 +192,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
   };
 
   const handleAckGroup = async (group: string) => {
-    const res = await engine.pollAndAckCdc(group, 500);
+    const res = await engine.pollAndAckCdc(group, 10000);
     setCdcNotice(
       `Group '${group}' polled ${res.polled} record(s), checkpointed LSN #${res.ackedLsn} (lag=${res.lag}).`,
     );
@@ -320,7 +328,9 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
           >
             <Play size={14} weight="fill" />
-            {running === 'query' ? `Executing ${queryCount} queries...` : `Run ${queryCount} GraphRAG Queries`}
+            {running === 'query'
+              ? `Running ${queryProgress} / ${queryCount} queries...`
+              : `Run ${queryCount} GraphRAG Queries`}
           </button>
 
           {queryRes && (

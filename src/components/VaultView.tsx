@@ -34,6 +34,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
 }) => {
   const [docs, setDocs] = useState<KnowledgeDocument[]>([]);
   const [filterText, setFilterText] = useState('');
+  const [visibleCount, setVisibleCount] = useState(60);
   const [selectedId, setSelectedId] = useState<string | null>(initialDocId ?? null);
   const [editing, setEditing] = useState(false);
   const [history, setHistory] = useState<BitemporalVersionRecord[]>([]);
@@ -188,7 +189,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
         </div>
 
         <div className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
-          {visibleDocs.map((doc) => {
+          {visibleDocs.slice(0, visibleCount).map((doc) => {
             const active = doc.id === selectedId && !editing;
             return (
               <button
@@ -217,6 +218,15 @@ export const VaultView: React.FC<VaultViewProps> = ({
               </button>
             );
           })}
+          {visibleDocs.length > visibleCount && (
+            <button
+              type="button"
+              onClick={() => setVisibleCount((n) => n + 80)}
+              className="w-full py-2.5 text-center text-xs font-semibold text-teal-700 hover:bg-teal-50/70 transition-colors cursor-pointer"
+            >
+              Show 80 more ({visibleDocs.length - visibleCount} remaining)
+            </button>
+          )}
           {visibleDocs.length === 0 && (
             <div className="p-6 text-center text-xs text-slate-500">
               No documents match your filter.
