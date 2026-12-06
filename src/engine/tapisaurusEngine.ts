@@ -615,24 +615,59 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     });
 
     const out = res.output ?? {};
-    const scoresObj = (out.scores ?? {}) as Record<string, number>;
-    const commObj = (out.communities ?? {}) as Record<string, number>;
+    const rawScores = out.scores;
+    const rawComms = out.communities;
+
+    const parsePagerank = (): Array<{ id: string; score: number }> => {
+      if (Array.isArray(rawScores)) {
+        return rawScores
+          .map((entry) => {
+            if (Array.isArray(entry) && entry.length >= 2) {
+              return { id: String(entry[0]), score: Number(Number(entry[1]).toFixed(5)) };
+            }
+            if (entry && typeof entry === 'object' && 'id' in entry && 'score' in entry) {
+              const e = entry as { id: unknown; score: unknown };
+              return { id: String(e.id), score: Number(Number(e.score).toFixed(5)) };
+            }
+            return null;
+          })
+          .filter((x): x is { id: string; score: number } => Boolean(x))
+          .sort((a, b) => b.score - a.score);
+      }
+      if (rawScores && typeof rawScores === 'object') {
+        return Object.entries(rawScores as Record<string, unknown>)
+          .map(([id, score]) => ({ id, score: Number(Number(score).toFixed(5)) }))
+          .sort((a, b) => b.score - a.score);
+      }
+      return [];
+    };
+
+    const parseCommunities = (): Array<{ id: string; community: number }> => {
+      if (Array.isArray(rawComms)) {
+        return rawComms
+          .map((entry) =>
+            Array.isArray(entry) && entry.length >= 2
+              ? { id: String(entry[0]), community: Number(entry[1]) }
+              : null,
+          )
+          .filter((x): x is { id: string; community: number } => Boolean(x));
+      }
+      if (rawComms && typeof rawComms === 'object') {
+        return Object.entries(rawComms as Record<string, unknown>).map(([id, community]) => ({
+          id,
+          community: Number(community),
+        }));
+      }
+      return [];
+    };
 
     return {
       algorithm: params.algorithm,
       elapsedMs: Number((res.elapsed_ms ?? 0).toFixed(3)),
       nodeCount: res.csr_nodes ?? 0,
       edgeCount: res.csr_edges ?? 0,
-      pagerank:
-        params.algorithm === 'pagerank'
-          ? Object.entries(scoresObj)
-              .map(([id, score]) => ({ id, score: Number(score.toFixed(5)) }))
-              .sort((a, b) => b.score - a.score)
-          : undefined,
-      communities:
-        params.algorithm === 'louvain'
-          ? Object.entries(commObj).map(([id, community]) => ({ id, community }))
-          : undefined,
+      pagerank: params.algorithm === 'pagerank' ? parsePagerank() : undefined,
+      communities: params.algorithm === 'louvain' ? parseCommunities() : undefined,
       path: params.algorithm === 'shortest_path' ? ((out.path as string[] | null) ?? null) : undefined,
       components: params.algorithm === 'components' ? ((out.components as string[][]) ?? []) : undefined,
     };

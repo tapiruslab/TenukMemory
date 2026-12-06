@@ -146,6 +146,8 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
         p95Ms: Number(percentile(latencies, 95).toFixed(3)),
         p99Ms: Number(percentile(latencies, 99).toFixed(3)),
       });
+    } catch (err) {
+      setBenchError(err instanceof Error ? err.message : 'GraphRAG query benchmark failed.');
     } finally {
       setRunning(null);
     }
@@ -153,6 +155,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
 
   const runMicroBench = async () => {
     setRunning('micro');
+    setBenchError(null);
     try {
       const bt = await engine.queryBitemporal({
         systemTimeAsOf: '2025-06-01',
@@ -168,6 +171,8 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
         nodes: pr.nodeCount,
         edges: pr.edgeCount,
       });
+    } catch (err) {
+      setBenchError(err instanceof Error ? err.message : 'Temporal + Graph micro-bench failed.');
     } finally {
       setRunning(null);
     }
