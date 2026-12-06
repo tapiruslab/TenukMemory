@@ -5,7 +5,9 @@ import {
   MagnifyingGlass,
   Plus,
   Trash,
+  UploadSimple,
 } from '@phosphor-icons/react';
+import { parseUploadedFile } from '../engine/fileImporter';
 import type {
   BitemporalVersionRecord,
   DepartmentId,
@@ -39,6 +41,8 @@ export const VaultView: React.FC<VaultViewProps> = ({
   const [editing, setEditing] = useState(false);
   const [history, setHistory] = useState<BitemporalVersionRecord[]>([]);
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   // Form state
@@ -146,6 +150,39 @@ export const VaultView: React.FC<VaultViewProps> = ({
     await refresh(null);
   };
 
+  const handleFilesUpload = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList).filter((f) =>
+      /\.(md|markdown|txt|pdf|csv|json)$/i.test(f.name),
+    );
+    if (files.length === 0) {
+      setStatusMsg('Supported formats: .md, .txt, .pdf, .csv, .json');
+      return;
+    }
+    setUploading(true);
+    setStatusMsg(null);
+    let lastDocId: string | null = null;
+    const warnings: string[] = [];
+    try {
+      const targetDept: DepartmentId = settings.tenant === 'all' ? 'engineering' : settings.tenant;
+      for (const file of files) {
+        const parsed = await parseUploadedFile(file, targetDept, 'Policy');
+        if (parsed.warning) warnings.push(`${file.name}: ${parsed.warning}`);
+        const saved = await engine.upsertDocument(parsed.input);
+        lastDocId = saved.docId;
+      }
+      onDataChanged();
+      await refresh(lastDocId);
+      setStatusMsg(
+        `Imported & indexed ${files.length} file(s) into Bitemporal Store, Vector Index, Knowledge Graph & CDC log.${warnings.length ? ` Note: ${warnings[0]}` : ''}`,
+      );
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'File import failed.');
+    } finally {
+      setUploading(false);
+      setDragActive(false);
+    }
+  };
+
   const visibleDocs = docs.filter((d) => {
     if (!filterText.trim()) return true;
     const q = filterText.toLowerCase();
@@ -186,6 +223,38 @@ export const VaultView: React.FC<VaultViewProps> = ({
               className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-800 focus:border-teal-600 focus:bg-white focus:outline-none"
             />
           </div>
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              if (e.dataTransfer.files?.length) void handleFilesUpload(e.dataTransfer.files);
+            }}
+            className={`flex items-center justify-center gap-2 rounded-lg border border-dashed px-3 py-2 text-[11px] font-medium transition-colors cursor-pointer ${
+              dragActive
+                ? 'border-teal-600 bg-teal-50 text-teal-900'
+                : 'border-slate-300 bg-slate-50/70 text-slate-600 hover:border-teal-500 hover:bg-teal-50/40'
+            }`}
+          >
+            <UploadSimple size={15} className="text-teal-600 shrink-0" />
+            <span>
+              {uploading ? 'Indexing uploaded files...' : 'Drop or Upload .md, .txt, .pdf'}
+            </span>
+            <input
+              type="file"
+              multiple
+              accept=".md,.markdown,.txt,.pdf,.csv,.json"
+              onChange={(e) => {
+                if (e.target.files?.length) void handleFilesUpload(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+          </label>
         </div>
 
         <div className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
