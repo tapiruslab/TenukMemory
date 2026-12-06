@@ -1,13 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import {
   ClockCounterClockwise,
+  CloudArrowUp,
   FloppyDisk,
+  LockSimple,
   MagnifyingGlass,
   Plus,
+  Sparkle,
   Trash,
   UploadSimple,
 } from '@phosphor-icons/react';
-import { parseUploadedFile } from '../engine/fileImporter';
+import {
+  buildDocumentMarkdown,
+  parseUploadedFile,
+  type OcrScanMeta,
+} from '../engine/fileImporter';
+import { runCloudVisionOcr } from '../engine/ocrEngine';
 import type {
   BitemporalVersionRecord,
   DepartmentId,
@@ -46,8 +54,12 @@ export const VaultView: React.FC<VaultViewProps> = ({
   const [history, setHistory] = useState<BitemporalVersionRecord[]>([]);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [ocrCache, setOcrCache] = useState<Record<string, OcrScanMeta>>({});
+  const [consentDocId, setConsentDocId] = useState<string | null>(null);
+  const [cloudScanning, setCloudScanning] = useState(false);
 
   // Form state
   const [formId, setFormId] = useState<string | undefined>(undefined);
@@ -159,35 +171,122 @@ export const VaultView: React.FC<VaultViewProps> = ({
 
   const handleFilesUpload = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList).filter((f) =>
-      /\.(md|markdown|txt|pdf|csv|json)$/i.test(f.name),
+      /\.(md|markdown|txt|pdf|csv|json|png|jpg|jpeg|webp)$/i.test(f.name),
     );
     if (files.length === 0) {
-      setStatusMsg('Supported formats: .md, .txt, .pdf, .csv, .json');
+      setStatusMsg('Supported formats: .md, .txt, .pdf, .png, .jpg, .webp, .csv, .json');
       return;
     }
     setUploading(true);
+    setUploadProgress('Preparing files...');
     setStatusMsg(null);
+    setConsentDocId(null);
     let lastDocId: string | null = null;
     const warnings: string[] = [];
+    const newOcrEntries: Record<string, OcrScanMeta> = {};
     try {
       const targetDept: DepartmentId =
         settings.tenant === 'all' ? (workspaces[0]?.id ?? 'engineering') : settings.tenant;
       for (const file of files) {
-        const parsed = await parseUploadedFile(file, targetDept, 'Policy');
+        const parsed = await parseUploadedFile(file, targetDept, 'Policy', (msg) =>
+          setUploadProgress(msg),
+        );
         if (parsed.warning) warnings.push(`${file.name}: ${parsed.warning}`);
         const saved = await engine.upsertDocument(parsed.input);
         lastDocId = saved.docId;
+        if (parsed.ocrMeta) {
+          newOcrEntries[saved.docId] = parsed.ocrMeta;
+        }
+      }
+      if (Object.keys(newOcrEntries).length > 0) {
+        setOcrCache((prev) => ({ ...prev, ...newOcrEntries }));
       }
       onDataChanged();
       await refresh(lastDocId);
+      const ocrCount = Object.keys(newOcrEntries).length;
       setStatusMsg(
-        `Imported & indexed ${files.length} file(s) into Bitemporal Store, Vector Index, Knowledge Graph & CDC log.${warnings.length ? ` Note: ${warnings[0]}` : ''}`,
+        `Imported & indexed ${files.length} file(s)${
+          ocrCount > 0 ? ` (${ocrCount} via 100% Local OCR — 0 bytes sent to cloud)` : ''
+        } into Bitemporal Store, Vector Index, Knowledge Graph & CDC log.${
+          warnings.length ? ` Note: ${warnings[0]}` : ''
+        }`,
       );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'File import failed.');
     } finally {
       setUploading(false);
+      setUploadProgress(null);
       setDragActive(false);
+    }
+  };
+
+  const handleApproveCloudOcr = async (doc: KnowledgeDocument, meta: OcrScanMeta) => {
+    setCloudScanning(true);
+    setUploadProgress('Connecting to Cloudflare Workers AI Vision...');
+    setStatusMsg(null);
+    try {
+      const cloudRes = await runCloudVisionOcr({
+        fileName: meta.fileName,
+        pages: meta.pageImages.map((p) => ({ pageNum: p.pageNum, dataUrl: p.dataUrl })),
+        consentConfirmed: true,
+        onProgress: (msg) => setUploadProgress(msg),
+      });
+
+      // Merge digital pages (if mixed PDF) with Cloud Vision extracted text
+      let mergedBody = cloudRes.text;
+      if (Object.keys(meta.digitalPageTexts).length > 0 && meta.totalPageCount > 1) {
+        const digitalHeader = Object.entries(meta.digitalPageTexts)
+          .sort(([a], [b]) => Number(a) - Number(b))
+          .map(([p, txt]) => `## Page ${p} (Digital Text)\n\n${txt}`)
+          .join('\n\n');
+        mergedBody = `${digitalHeader}\n\n${cloudRes.text}`.trim();
+      }
+
+      const content = buildDocumentMarkdown(
+        doc.title,
+        meta.fileName,
+        meta.totalPageCount,
+        mergedBody || '(No readable text detected by Cloud Vision AI.)',
+        `Cloud Vision AI · ${cloudRes.model.split('/').pop()} · ${(cloudRes.elapsedMs / 1000).toFixed(1)}s`,
+      );
+
+      const nextTags = Array.from(
+        new Set([...doc.tags.filter((t) => t !== 'local-ocr'), 'cloud-vision-ocr']),
+      );
+
+      const saved = await engine.upsertDocument({
+        id: doc.id,
+        title: doc.title,
+        department: doc.department,
+        category: doc.category,
+        author: `Cloud Vision AI (${cloudRes.model.split('/').pop()})`,
+        tags: nextTags,
+        validFrom: doc.validFrom,
+        validTo: doc.validTo,
+        content,
+      });
+
+      setOcrCache((prev) => ({
+        ...prev,
+        [doc.id]: {
+          ...meta,
+          engine: 'cloud-vision',
+          elapsedMs: cloudRes.elapsedMs,
+          extractedChars: cloudRes.text.length,
+          lowConfidence: false,
+        },
+      }));
+      setConsentDocId(null);
+      onDataChanged();
+      await refresh(saved.docId);
+      setStatusMsg(
+        `Cloud Vision AI (${cloudRes.model}) finished in ${(cloudRes.elapsedMs / 1000).toFixed(1)}s and saved as v${saved.version}. Your original v1 local scan remains preserved in Bitemporal history.`,
+      );
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Cloud Vision OCR failed.');
+    } finally {
+      setCloudScanning(false);
+      setUploadProgress(null);
     }
   };
 
@@ -251,8 +350,8 @@ export const VaultView: React.FC<VaultViewProps> = ({
             <UploadSimple size={15} className="text-teal-600 shrink-0" />
             <span>
               {uploading
-                ? 'Indexing uploaded files...'
-                : `Drop or Upload .md, .txt, .pdf${
+                ? uploadProgress ?? 'Indexing uploaded files...'
+                : `Drop or Upload .md, .txt, .pdf, .png, .jpg${
                     settings.tenant !== 'all'
                       ? ` → ${workspaces.find((w) => w.id === settings.tenant)?.label ?? settings.tenant}`
                       : ''
@@ -261,7 +360,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
             <input
               type="file"
               multiple
-              accept=".md,.markdown,.txt,.pdf,.csv,.json"
+              accept=".md,.markdown,.txt,.pdf,.csv,.json,.png,.jpg,.jpeg,.webp"
               onChange={(e) => {
                 if (e.target.files?.length) void handleFilesUpload(e.target.files);
                 e.target.value = '';
@@ -533,6 +632,100 @@ export const VaultView: React.FC<VaultViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {ocrCache[activeDoc.id] && (() => {
+              const meta = ocrCache[activeDoc.id];
+              const totalKb = meta.pageImages.reduce((sum, p) => sum + p.approxKb, 0);
+              const askingConsent = consentDocId === activeDoc.id;
+
+              if (meta.engine === 'cloud-vision') {
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900">
+                    <div className="flex items-center gap-2">
+                      <Sparkle size={15} weight="fill" className="text-emerald-600 shrink-0" />
+                      <span>
+                        <strong>Cloud Vision AI Enhanced</strong> ({(meta.elapsedMs / 1000).toFixed(1)}s ·{' '}
+                        {meta.scannedPageCount} page{meta.scannedPageCount === 1 ? '' : 's'}) — original local scan preserved in Bitemporal history.
+                      </span>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div className="space-y-2.5">
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${
+                      meta.lowConfidence
+                        ? 'border-amber-200 bg-amber-50/70 text-amber-950'
+                        : 'border-slate-200 bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <LockSimple size={15} weight="bold" className="text-teal-700 shrink-0" />
+                      <span>
+                        <strong>100% Local On-Device OCR</strong> ·{' '}
+                        <span className="font-mono">
+                          {(meta.elapsedMs / 1000).toFixed(1)}s · {meta.scannedPageCount}p · {meta.avgConfidence}% conf
+                        </span>{' '}
+                        — zero bytes sent to cloud.
+                        {meta.lowConfidence && ' Complex table or handwriting detected?'}
+                      </span>
+                    </div>
+                    {!askingConsent && meta.pageImages.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={cloudScanning}
+                        onClick={() => setConsentDocId(activeDoc.id)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-teal-800 hover:bg-teal-50 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <CloudArrowUp size={14} weight="bold" />
+                        Enhance with Cloud Vision AI
+                      </button>
+                    )}
+                  </div>
+
+                  {askingConsent && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 p-3.5 space-y-2.5 text-xs text-slate-800">
+                      <div className="flex items-center gap-2 font-bold text-amber-950">
+                        <CloudArrowUp size={16} weight="bold" className="text-amber-700 shrink-0" />
+                        <span>Permission Required — Send Scan to Cloudflare Workers AI?</span>
+                      </div>
+                      <p className="leading-relaxed text-slate-700">
+                        By default, TenukMemory processes scans <strong>100% locally</strong>. If you approve,{' '}
+                        <code className="font-mono text-[11px] bg-white px-1 py-0.5 rounded border border-amber-200">
+                          {meta.fileName}
+                        </code>{' '}
+                        ({meta.pageImages.length} page image{meta.pageImages.length === 1 ? '' : 's'}, ~{totalKb} KB) will be sent to{' '}
+                        <strong>Cloudflare Workers AI Vision</strong> to extract cleaner tables, Bahasa Melayu/English text, and handwriting.
+                        Images are processed ephemerally and <strong>not stored on the server</strong>.
+                      </p>
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={cloudScanning}
+                          onClick={() => setConsentDocId(null)}
+                          className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                        >
+                          Cancel (Keep Local Only)
+                        </button>
+                        <button
+                          type="button"
+                          disabled={cloudScanning}
+                          onClick={() => void handleApproveCloudOcr(activeDoc, meta)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-teal-800 cursor-pointer disabled:opacity-60"
+                        >
+                          <Sparkle size={14} weight="fill" />
+                          {cloudScanning
+                            ? uploadProgress ?? 'Scanning with Cloud Vision AI...'
+                            : 'Approve & Re-Scan with Cloud AI'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <MarkdownView content={activeDoc.content} />
 

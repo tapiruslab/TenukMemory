@@ -53,6 +53,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content, onCitationC
   const lines = content.split('\n');
   const elements: React.ReactNode[] = [];
   let listBuffer: React.ReactNode[] = [];
+  let tableBuffer: string[][] = [];
 
   const flushList = (key: string) => {
     if (listBuffer.length > 0) {
@@ -65,12 +66,65 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content, onCitationC
     }
   };
 
+  const flushTable = (key: string) => {
+    if (tableBuffer.length > 0) {
+      const [header, ...rows] = tableBuffer;
+      elements.push(
+        <div key={key} className="my-3 overflow-x-auto rounded-lg border border-slate-200">
+          <table className="min-w-full divide-y divide-slate-200 text-xs">
+            <thead className="bg-slate-50">
+              <tr>
+                {header.map((cell, ci) => (
+                  <th
+                    key={ci}
+                    className="px-3 py-2 text-left font-semibold text-slate-700 whitespace-nowrap"
+                  >
+                    {renderInline(cell, onCitationClick)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 bg-white">
+              {rows.map((row, ri) => (
+                <tr key={ri} className="hover:bg-slate-50/70">
+                  {header.map((_, ci) => (
+                    <td key={ci} className="px-3 py-2 text-slate-700">
+                      {renderInline(row[ci] ?? '', onCitationClick)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      tableBuffer = [];
+    }
+  };
+
   lines.forEach((rawLine, i) => {
     const line = rawLine.trim();
     if (!line) {
       flushList(`list-${i}`);
+      flushTable(`table-${i}`);
       return;
     }
+
+    if (line.startsWith('|') && line.endsWith('|') && line.includes('|')) {
+      flushList(`list-${i}`);
+      const cells = line
+        .slice(1, -1)
+        .split('|')
+        .map((c) => c.trim());
+      // Skip separator row like | --- | :---: |
+      if (cells.every((c) => /^:?-{2,}:?$/.test(c))) {
+        return;
+      }
+      tableBuffer.push(cells);
+      return;
+    }
+
+    flushTable(`table-${i}`);
 
     if (line.startsWith('### ')) {
       flushList(`list-${i}`);
@@ -121,6 +175,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ content, onCitationC
   });
 
   flushList('list-end');
+  flushTable('table-end');
 
   return <div className="space-y-0.5">{elements}</div>;
 };

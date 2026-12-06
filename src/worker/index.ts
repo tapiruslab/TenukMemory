@@ -13,6 +13,19 @@ interface EmbedRequestBody {
   model?: string;
 }
 
+interface OcrRequestBody {
+  imageDataUrl: string;
+  fileName?: string;
+  pageNum?: number;
+  totalPages?: number;
+  consentConfirmed?: boolean;
+}
+
+const OCR_VISION_MODELS = [
+  '@cf/google/gemma-3-12b-it',
+  '@cf/meta/llama-4-scout-17b-16e-instruct',
+] as const;
+
 const ALLOWED_CHAT_MODELS = new Set([
   '@cf/meta/llama-3.1-8b-instruct-fast',
   '@cf/meta/llama-3.1-8b-instruct',
@@ -161,6 +174,106 @@ export default {
           502,
         );
       }
+    }
+
+    if (url.pathname === '/api/ai/ocr' && request.method === 'POST') {
+      if (!env.AI) {
+        return jsonResponse(
+          { ok: false, error: 'Cloudflare Workers AI binding (env.AI) is not active.' },
+          503,
+        );
+      }
+      const t0 = Date.now();
+      let body: OcrRequestBody;
+      try {
+        body = (await request.json()) as OcrRequestBody;
+      } catch {
+        return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400);
+      }
+
+      if (body.consentConfirmed !== true) {
+        return jsonResponse(
+          { ok: false, error: 'Explicit user consent is required for Cloud Vision OCR.' },
+          400,
+        );
+      }
+
+      const imageDataUrl = (body.imageDataUrl ?? '').trim();
+      if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(imageDataUrl)) {
+        return jsonResponse(
+          { ok: false, error: 'imageDataUrl must be a base64 JPEG, PNG, or WebP data URI.' },
+          400,
+        );
+      }
+      if (imageDataUrl.length > 4_500_000) {
+        return jsonResponse(
+          { ok: false, error: 'Image payload exceeds 4 MB edge limit.' },
+          413,
+        );
+      }
+
+      const pageHint =
+        body.pageNum && body.totalPages
+          ? ` (Page ${body.pageNum} of ${body.totalPages})`
+          : '';
+      const ocrInstruction = [
+        `Perform high-accuracy OCR on this scanned document image${pageHint}.`,
+        'Extract ALL visible text verbatim in its original language (Bahasa Melayu, English, or bilingual).',
+        'Preserve headings, dates, IDs, signatures/checkmarks (mark as ✓ or [Signed]), and format any tables as clean GitHub-flavored Markdown tables.',
+        'Do NOT summarize, translate, skip rows, or add conversational commentary. Output ONLY the extracted Markdown content.',
+      ].join(' ');
+
+      let lastErr = 'Cloud Vision OCR failed.';
+      for (const model of OCR_VISION_MODELS) {
+        try {
+          const result = (await env.AI.run(model as keyof AiModels, {
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: ocrInstruction },
+                  { type: 'image_url', image_url: { url: imageDataUrl } },
+                ],
+              },
+            ],
+            max_tokens: 2048,
+            temperature: 0.1,
+          } as Record<string, unknown>)) as {
+            response?: string;
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+
+          const extracted = (
+            result?.response ??
+            result?.choices?.[0]?.message?.content ??
+            ''
+          ).trim();
+
+          if (extracted) {
+            console.log(
+              JSON.stringify({
+                event: 'workers_ai_ocr',
+                model,
+                latencyMs: Date.now() - t0,
+                fileName: body.fileName ?? 'scan',
+                pageNum: body.pageNum ?? 1,
+                chars: extracted.length,
+              }),
+            );
+            return jsonResponse({
+              ok: true,
+              provider: 'workers-ai-vision',
+              model,
+              text: extracted,
+              latencyMs: Date.now() - t0,
+            });
+          }
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      return jsonResponse({ ok: false, error: lastErr }, 502);
     }
 
     // Fall back to Workers Static Assets SPA handler
