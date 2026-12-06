@@ -1,0 +1,41 @@
+services:
+  tapisaurusdb:
+    build:
+      context: .
+      dockerfile: docker/tapisaurus.Dockerfile
+      args:
+        TAPISAURUS_VERSION: ${TAPISAURUS_VERSION:-v0.5.1}
+    container_name: tenuk-tapisaurusdb
+    restart: unless-stopped
+    environment:
+      TAPISAURUS_ADMIN_USER: ${TAPISAURUS_ADMIN_USER:-admin}
+      TAPISAURUS_ADMIN_PASS: ${TAPISAURUS_ADMIN_PASS:-change-me-in-production}
+      TAPISAURUS_ALLOWED_ORIGINS: ${TAPISAURUS_ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080,https://memory.tapirusdb.com}
+      TAPISAURUS_RATE_LIMIT: ${TAPISAURUS_RATE_LIMIT:-50000}
+    ports:
+      - "${TAPISAURUS_HTTP_PORT:-27018}:27018"
+      - "${TAPISAURUS_PG_PORT:-5433}:5433"
+      - "${TAPISAURUS_GRPC_PORT:-50051}:50051"
+    volumes:
+      - tapisaurus_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:27018/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  tenuk-memory:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tenuk-memory-web
+    restart: unless-stopped
+    depends_on:
+      tapisaurusdb:
+        condition: service_healthy
+    ports:
+      - "${TENUK_PORT:-8080}:80"
+
+volumes:
+  tapisaurus_data:
+    driver: local
