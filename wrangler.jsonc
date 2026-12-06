@@ -2,7 +2,13 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "tenuk-memory",
   "main": "src/worker/index.ts",
-  "compatibility_date": "2025-05-01",
+  "compatibility_date": "2026-04-01",
+  "routes": [
+    {
+      "pattern": "memory.tapirusdb.com",
+      "custom_domain": true
+    }
+  ],
   "observability": {
     "enabled": true,
     "traces": {
