@@ -41,7 +41,6 @@ export const App: React.FC = () => {
   const [stats, setStats] = useState<EngineStats | null>(null);
   const [engineReady, setEngineReady] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
-  const [refreshTick, setRefreshTick] = useState(0);
 
   const engine = useMemo(() => createMemoryEngine(settings), [
     settings.mode,
@@ -89,7 +88,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [engine, settings.tenant, refreshTick]);
+  }, [engine, settings.tenant]);
 
   const openDocumentInVault = (docId: string) => {
     setVaultDocId(docId);
@@ -286,7 +285,6 @@ export const App: React.FC = () => {
                   settings={settings}
                   initialDocId={vaultDocId}
                   onDataChanged={() => {
-                    setRefreshTick((n) => n + 1);
                     void refreshStats();
                   }}
                 />
@@ -307,7 +305,6 @@ export const App: React.FC = () => {
                   settings={settings}
                   stats={stats}
                   onDataChanged={() => {
-                    setRefreshTick((n) => n + 1);
                     void refreshStats();
                   }}
                 />
@@ -318,7 +315,6 @@ export const App: React.FC = () => {
                   engine={engine}
                   onSaveSettings={handleSaveSettings}
                   onDataChanged={() => {
-                    setRefreshTick((n) => n + 1);
                     void refreshStats();
                   }}
                 />

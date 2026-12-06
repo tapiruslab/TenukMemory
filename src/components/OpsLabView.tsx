@@ -62,6 +62,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
   const [queryProgress, setQueryProgress] = useState<number>(0);
 
   const [ingestRes, setIngestRes] = useState<IngestBenchResult | null>(null);
+  const [benchError, setBenchError] = useState<string | null>(null);
   const [queryRes, setQueryRes] = useState<QueryBenchResult | null>(null);
   const [microRes, setMicroRes] = useState<MicroBenchResult | null>(null);
   const [cipBench, setCipBench] = useState<{
@@ -93,11 +94,14 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
 
   const runIngestBench = async () => {
     setRunning('ingest');
+    setBenchError(null);
     try {
       const res = await engine.bulkBenchmarkIngest(ingestSize, 'engineering');
       setIngestRes(res);
       onDataChanged();
       await loadCdc();
+    } catch (err) {
+      setBenchError(err instanceof Error ? err.message : 'Bulk ingest failed.');
     } finally {
       setRunning(null);
     }
@@ -260,6 +264,12 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
           </div>
         </div>
       </div>
+
+      {benchError && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-800">
+          Benchmark error: {benchError}
+        </div>
+      )}
 
       {/* Benchmark Cards Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
