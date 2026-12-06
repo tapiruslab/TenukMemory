@@ -107,15 +107,20 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
   private serverVersion = 'TapisaurusDB v0.5.0';
   // Lightweight doc hydration cache so /v1/graph/rag never re-downloads 5,000+ docs per query
   private docCache = new Map<string, KnowledgeDocument>();
+  private supportsUnifiedMemory: boolean | null = null;
+  private supportsTenantHeader = false;
 
   constructor(baseUrl: string, token = '', _defaultTenant: TenantFilter = 'all') {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.token = token.trim();
   }
 
-  private headers(): Record<string, string> {
+  private headers(tenant?: TenantFilter): Record<string, string> {
     const h: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.token) h['Authorization'] = `Bearer ${this.token}`;
+    if (this.supportsTenantHeader && tenant && tenant !== 'all') {
+      h['X-Tenant-Id'] = tenant;
+    }
     return h;
   }
 
@@ -145,11 +150,11 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     method: string,
     path: string,
     body?: unknown,
-    _tenant?: TenantFilter,
+    tenant?: TenantFilter,
   ): Promise<T> {
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
-      headers: this.headers(),
+      headers: this.headers(tenant),
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
@@ -192,6 +197,16 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     const health = await this.checkHealth();
     if (!health.ok) {
       throw new Error(health.error || `Cannot reach TapisaurusDB at ${this.baseUrl}`);
+    }
+
+    // Probe cross-origin X-Tenant-Id CORS support (enabled in v0.5.1+)
+    try {
+      const probe = await fetch(`${this.baseUrl}/v1/health`, {
+        headers: { 'X-Tenant-Id': 'all' },
+      });
+      this.supportsTenantHeader = probe.ok;
+    } catch {
+      this.supportsTenantHeader = false;
     }
 
     // 1. Enable SQL:2011 Bitemporal versioning on tenuk_docs
@@ -316,6 +331,62 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       updatedAt: new Date(now).toISOString(),
     };
 
+    const tempDoc: KnowledgeDocument = {
+      id: docId,
+      ...docPayload,
+      version: 1,
+    };
+    const vec = computeLocalEmbedding(
+      `${tempDoc.title} ${tempDoc.department} ${tempDoc.tags.join(' ')} ${tempDoc.content}`,
+    );
+    const { vertices, edges } = extractEntitiesFromDocument(tempDoc);
+
+    // Fast path: Single-roundtrip atomic multi-model upsert (`POST /v1/memory/upsert`)
+    if (this.supportsUnifiedMemory !== false) {
+      try {
+        const unified = await this.request<{ version: RawBitemporalVersion }>(
+          'POST',
+          '/v1/memory/upsert',
+          {
+            collection: COLLECTION,
+            id: docId,
+            document: docPayload,
+            sys_ts: now,
+            valid_from: validFrom,
+            valid_to: validTo,
+            vector_index: VECTOR_INDEX,
+            vector_id: `doc:${docId}`,
+            embedding: vec,
+            vertices: vertices.map((v) => ({
+              id: v.id,
+              label: v.label,
+              properties: { kind: v.kind, department: v.department, ...(v.properties ?? {}) },
+              overwrite: v.kind === 'document',
+            })),
+            edges: edges.map((e) => ({
+              from: e.from,
+              to: e.to,
+              relation: e.relation,
+              weight: e.weight,
+            })),
+          },
+          input.department,
+        );
+        this.supportsUnifiedMemory = true;
+        const mapped = mapVersion(unified.version);
+        this.docCache.set(docId, mapped.document);
+        return mapped;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('404') || msg.includes('405')) {
+          this.supportsUnifiedMemory = false;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // Legacy v0.5.0 multi-call fallback
     const res = await this.request<{ version: RawBitemporalVersion }>(
       'POST',
       `/v1/bitemporal/${COLLECTION}/upsert`,
@@ -333,9 +404,6 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     this.docCache.set(docId, mapped.document);
 
     // Sync HNSW Vector Index
-    const vec = computeLocalEmbedding(
-      `${mapped.document.title} ${mapped.document.department} ${mapped.document.tags.join(' ')} ${mapped.document.content}`,
-    );
     await this.request('DELETE', `/v1/vector/${VECTOR_INDEX}/${encodeURIComponent(`doc:${docId}`)}`).catch(
       () => undefined,
     );
@@ -346,7 +414,6 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     }).catch(() => undefined);
 
     // Sync Knowledge Graph vertices & typed edges
-    const { vertices, edges } = extractEntitiesFromDocument(mapped.document);
     await Promise.all(
       vertices.map((v) =>
         this.request('POST', '/v1/graph/vertices', {
