@@ -72,7 +72,20 @@ export const AskView: React.FC<AskViewProps> = ({ engine, settings, onOpenDocume
         asOfValidTime: timeTravelEnabled ? asOfValidTime : undefined,
       });
       setRagResult(rag);
-      const ans = await generateGraphRagAnswer(q, rag, settings);
+      setAiAnswer(null);
+      const ans = await generateGraphRagAnswer(q, rag, settings, {
+        onProgress: (p) => {
+          setAiAnswer({
+            answer: p.partialText,
+            providerUsed: settings.aiProvider,
+            modelUsed: settings.cipanionModel || 'streaming...',
+            latencyMs: p.ttftMs ?? 0,
+            ttftMs: p.ttftMs,
+            tokensPerSec: p.decodeTokSec,
+            completionTokens: p.tokens,
+          });
+        },
+      });
       setAiAnswer(ans);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'GraphRAG query failed.');
@@ -233,9 +246,12 @@ export const AskView: React.FC<AskViewProps> = ({ engine, settings, onOpenDocume
                 </div>
                 <div className="flex items-center gap-3 font-mono text-[11px] text-slate-500 tabular-nums">
                   <span>GraphRAG: {ragResult.latencyMs} ms</span>
-                  <span>Synthesis: {aiAnswer.latencyMs} ms</span>
+                  {aiAnswer.ttftMs ? <span>TTFT: {aiAnswer.ttftMs} ms</span> : null}
+                  <span>Total: {aiAnswer.latencyMs} ms</span>
                   {aiAnswer.tokensPerSec ? (
-                    <span className="font-semibold text-teal-700">{aiAnswer.tokensPerSec} tok/s</span>
+                    <span className="font-semibold text-teal-700">
+                      {aiAnswer.tokensPerSec} tok/s
+                    </span>
                   ) : null}
                 </div>
               </div>

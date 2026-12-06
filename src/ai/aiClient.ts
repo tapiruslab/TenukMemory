@@ -1,11 +1,20 @@
 import type { AiProviderId, EngineSettings, GraphRagQueryResult } from '../types/memory';
 
+export interface AiStreamProgress {
+  partialText: string;
+  ttftMs?: number;
+  tokens: number;
+  decodeTokSec?: number;
+}
+
 export interface AiAnswerResult {
   answer: string;
   providerUsed: AiProviderId;
   modelUsed: string;
   latencyMs: number;
+  ttftMs?: number;
   tokensPerSec?: number;
+  completionTokens?: number;
   fallbackNotice?: string;
 }
 
@@ -97,7 +106,6 @@ export function synthesizeExtractiveAnswer(
   );
   lines.push('');
 
-  // Extract bullet points or salient paragraphs matching the query
   const qWords = question
     .toLowerCase()
     .split(/[^a-z0-9]+/)
@@ -128,7 +136,6 @@ export function synthesizeExtractiveAnswer(
 
   lines.push(...extractedBullets);
 
-  // Add GraphRAG entity connections
   const connectedEntities = Array.from(
     new Set(rag.hits.flatMap((h) => h.matchedEntities).filter(Boolean)),
   ).slice(0, 6);
@@ -147,10 +154,33 @@ export function synthesizeExtractiveAnswer(
   };
 }
 
+/**
+ * Compact prompt builder for local LLMs (keeps prefill fast while preserving high-signal GraphRAG citations).
+ */
+function buildCompactContext(rag: GraphRagQueryResult, maxChars = 3000): string {
+  const parts: string[] = [];
+  let used = 0;
+  for (let i = 0; i < Math.min(3, rag.hits.length); i++) {
+    const h = rag.hits[i];
+    const header = `[${i + 1}] ${h.doc.title} (${h.doc.department}, v${h.doc.version}, valid ${h.doc.validFrom}..${h.doc.validTo})\n`;
+    const budget = Math.max(240, Math.floor((maxChars - used) / (Math.min(3, rag.hits.length) - i)) - header.length);
+    const body = h.doc.content.slice(0, budget).trim();
+    const block = `${header}${body}`;
+    parts.push(block);
+    used += block.length + 2;
+    if (used >= maxChars) break;
+  }
+  return parts.join('\n\n');
+}
+
 export async function generateGraphRagAnswer(
   question: string,
   rag: GraphRagQueryResult,
   settings: EngineSettings,
+  options?: {
+    maxTokens?: number;
+    onProgress?: (progress: AiStreamProgress) => void;
+  },
 ): Promise<AiAnswerResult> {
   if (settings.aiProvider === 'extractive') {
     return synthesizeExtractiveAnswer(question, rag);
@@ -203,27 +233,31 @@ export async function generateGraphRagAnswer(
     }
   }
 
-  // 2. Cipanion Local Engine (http://127.0.0.1:11434/v1/chat/completions or Cloudflare Tunnel URL)
+  // 2. Cipanion Local Engine (SSE Streaming + exact TTFT & pure Decode tok/s!)
   if (settings.aiProvider === 'cipanion') {
     const t0 = performance.now();
     const base = settings.cipanionUrl.replace(/\/+$/, '');
+    const compactCtx = buildCompactContext(rag, 2800);
+    const maxTokens = options?.maxTokens ?? 256;
+
     try {
       const res = await fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: settings.cipanionModel || 'default',
+          stream: true,
           temperature: 0.2,
-          max_tokens: 512,
+          max_tokens: maxTokens,
           messages: [
             {
               role: 'system',
               content:
-                'You are TenukMemory running on the local Cipanion inference engine. Answer concisely using ONLY the verified GraphRAG context provided, with [1][2] citations. Match the user language (English or Bahasa Melayu).',
+                'You are TenukMemory on local Cipanion. Answer concisely using ONLY the numbered context [1][2][3] with inline citations. Match user language (English or Bahasa Melayu).',
             },
             {
               role: 'user',
-              content: `${rag.graphContextMarkdown.slice(0, 8000)}\n\nQuestion: ${question}`,
+              content: `${compactCtx}\n\nQuestion: ${question}`,
             },
           ],
         }),
@@ -231,6 +265,94 @@ export async function generateGraphRagAnswer(
       if (!res.ok) {
         throw new Error(`Cipanion returned HTTP ${res.status}`);
       }
+
+      const contentType = res.headers.get('content-type') ?? '';
+      // Handle SSE streaming response (`text/event-stream`)
+      if (contentType.includes('text/event-stream') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let fullText = '';
+        let modelUsed = settings.cipanionModel || 'cipanion-local';
+        let firstTokenAt: number | null = null;
+        let lastTokenAt = t0;
+        let tokenEvents = 0;
+        let reportedCompletionTokens: number | undefined;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+
+            try {
+              const chunk = JSON.parse(payload) as {
+                model?: string;
+                choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+                usage?: { completion_tokens?: number };
+              };
+              if (chunk.model) modelUsed = chunk.model;
+              if (chunk.usage?.completion_tokens) {
+                reportedCompletionTokens = chunk.usage.completion_tokens;
+              }
+              const delta =
+                chunk.choices?.[0]?.delta?.content ??
+                chunk.choices?.[0]?.message?.content ??
+                '';
+              if (delta) {
+                const now = performance.now();
+                if (firstTokenAt === null) firstTokenAt = now;
+                lastTokenAt = now;
+                fullText += delta;
+                tokenEvents += 1;
+
+                const decodeSec = Math.max((lastTokenAt - firstTokenAt) / 1000, 0.001);
+                options?.onProgress?.({
+                  partialText: fullText,
+                  ttftMs: Number((firstTokenAt - t0).toFixed(1)),
+                  tokens: tokenEvents,
+                  decodeTokSec:
+                    tokenEvents > 1 ? Number(((tokenEvents - 1) / decodeSec).toFixed(1)) : undefined,
+                });
+              }
+            } catch {
+              // Ignore partial non-JSON SSE heartbeat frames
+            }
+          }
+        }
+
+        const totalMs = performance.now() - t0;
+        const answer = fullText.trim();
+        if (!answer) throw new Error('Cipanion stream finished with empty completion.');
+
+        const ttftMs = firstTokenAt !== null ? Number((firstTokenAt - t0).toFixed(1)) : Number(totalMs.toFixed(1));
+        const finalTokens = reportedCompletionTokens ?? Math.max(tokenEvents, Math.round(answer.length / 4));
+        const decodeWindowSec =
+          firstTokenAt !== null && lastTokenAt > firstTokenAt
+            ? (lastTokenAt - firstTokenAt) / 1000
+            : Math.max(totalMs / 1000, 0.001);
+        const pureDecodeTokSec = Number((Math.max(1, finalTokens - 1) / decodeWindowSec).toFixed(1));
+
+        return {
+          answer,
+          providerUsed: 'cipanion',
+          modelUsed,
+          latencyMs: Number(totalMs.toFixed(1)),
+          ttftMs,
+          tokensPerSec: pureDecodeTokSec,
+          completionTokens: finalTokens,
+        };
+      }
+
+      // Fallback: non-streaming JSON response
       const data = (await res.json()) as {
         model?: string;
         choices?: Array<{ message?: { content?: string } }>;
@@ -246,6 +368,7 @@ export async function generateGraphRagAnswer(
         modelUsed: data.model ?? (settings.cipanionModel || 'cipanion-local'),
         latencyMs: Number(elapsedMs.toFixed(1)),
         tokensPerSec: Number(((completionTokens / Math.max(elapsedMs, 1)) * 1000).toFixed(1)),
+        completionTokens,
       };
     } catch (err) {
       const fallback = synthesizeExtractiveAnswer(question, rag);

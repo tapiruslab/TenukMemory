@@ -101,35 +101,51 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
   readonly mode = 'tapisaurus' as const;
   private baseUrl: string;
   private token: string;
-  private defaultTenant: TenantFilter;
   private booted = false;
   private serverVersion = 'TapisaurusDB v0.5.0';
 
-  constructor(baseUrl: string, token = '', defaultTenant: TenantFilter = 'all') {
+  constructor(baseUrl: string, token = '', _defaultTenant: TenantFilter = 'all') {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.token = token.trim();
-    this.defaultTenant = defaultTenant;
   }
 
-  private headers(tenant?: TenantFilter): Record<string, string> {
+  private headers(): Record<string, string> {
     const h: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.token) h['Authorization'] = `Bearer ${this.token}`;
-    const effTenant = tenant ?? this.defaultTenant;
-    if (effTenant && effTenant !== 'all') {
-      h['X-Tenant-Id'] = effTenant;
-    }
     return h;
+  }
+
+  static async login(
+    baseUrl: string,
+    username: string,
+    password: string,
+  ): Promise<{ ok: boolean; token?: string; role?: string; error?: string }> {
+    const clean = baseUrl.replace(/\/+$/, '');
+    try {
+      const res = await fetch(`${clean}/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = (await res.json()) as ApiEnvelope<{ token?: string; role?: string }>;
+      if (!res.ok || !data.success || !data.data?.token) {
+        return { ok: false, error: data.error || `Login failed (HTTP ${res.status})` };
+      }
+      return { ok: true, token: data.data.token, role: data.data.role };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+    }
   }
 
   private async request<T>(
     method: string,
     path: string,
     body?: unknown,
-    tenant?: TenantFilter,
+    _tenant?: TenantFilter,
   ): Promise<T> {
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
-      headers: this.headers(tenant),
+      headers: this.headers(),
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();

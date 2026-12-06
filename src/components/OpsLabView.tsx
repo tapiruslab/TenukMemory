@@ -68,7 +68,10 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
     ok: boolean;
     model: string;
     latencyMs: number;
+    ttftMs?: number;
     tokSec?: number;
+    tokens?: number;
+    preview?: string;
     note?: string;
   } | null>(null);
 
@@ -168,6 +171,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
 
   const runCipanionBench = async () => {
     setRunning('cipanion');
+    setCipBench(null);
     try {
       const rag = await engine.graphRagSearch({
         query: 'Summarize TapisaurusDB v0.5 and Cipanion architecture in 3 concise bullet points.',
@@ -178,12 +182,29 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
         'Summarize TapisaurusDB v0.5 and Cipanion architecture in 3 concise bullet points.',
         rag,
         { ...settings, aiProvider: 'cipanion' },
+        {
+          maxTokens: 160,
+          onProgress: (p) => {
+            setCipBench({
+              ok: true,
+              model: settings.cipanionModel || 'streaming...',
+              latencyMs: p.ttftMs ?? 0,
+              ttftMs: p.ttftMs,
+              tokSec: p.decodeTokSec,
+              tokens: p.tokens,
+              preview: p.partialText,
+            });
+          },
+        },
       );
       setCipBench({
         ok: ans.providerUsed === 'cipanion',
         model: ans.modelUsed,
         latencyMs: ans.latencyMs,
+        ttftMs: ans.ttftMs,
         tokSec: ans.tokensPerSec,
+        tokens: ans.completionTokens,
+        preview: ans.answer,
         note: ans.fallbackNotice,
       });
     } finally {
@@ -418,15 +439,34 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
           </button>
 
           {cipBench && (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-2">
               <div className="font-mono font-semibold text-slate-900">
-                Status: {cipBench.ok ? 'LIVE CIPANION' : 'FALLBACK (CIPANION OFFLINE)'} · Model:{' '}
+                Status: {cipBench.ok ? 'LIVE CIPANION (SSE)' : 'FALLBACK (CIPANION OFFLINE)'} · Model:{' '}
                 {cipBench.model}
               </div>
-              <div className="font-mono text-teal-700">
-                Latency: {cipBench.latencyMs} ms
-                {cipBench.tokSec ? ` · Decode: ${cipBench.tokSec} tok/s` : ''}
+              <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
+                <div className="rounded bg-white border border-slate-200 px-2 py-1.5">
+                  <div className="text-[10px] text-slate-500">TTFT</div>
+                  <div className="font-bold text-slate-900">
+                    {cipBench.ttftMs !== undefined ? `${cipBench.ttftMs} ms` : '—'}
+                  </div>
+                </div>
+                <div className="rounded bg-teal-50 border border-teal-200 px-2 py-1.5">
+                  <div className="text-[10px] text-teal-700">PURE DECODE</div>
+                  <div className="font-bold text-teal-900">
+                    {cipBench.tokSec !== undefined ? `${cipBench.tokSec} tok/s` : '—'}
+                  </div>
+                </div>
+                <div className="rounded bg-white border border-slate-200 px-2 py-1.5">
+                  <div className="text-[10px] text-slate-500">TOTAL ({cipBench.tokens ?? 0} tok)</div>
+                  <div className="font-bold text-slate-900">{cipBench.latencyMs} ms</div>
+                </div>
               </div>
+              {cipBench.preview && (
+                <div className="rounded bg-white border border-slate-200 p-2 font-mono text-[11px] text-slate-700 max-h-28 overflow-y-auto whitespace-pre-wrap">
+                  {cipBench.preview}
+                </div>
+              )}
               {cipBench.note && <div className="text-amber-800">{cipBench.note}</div>}
             </div>
           )}

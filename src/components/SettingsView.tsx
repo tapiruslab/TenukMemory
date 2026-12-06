@@ -28,6 +28,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDataChanged,
 }) => {
   const [draft, setDraft] = useState<EngineSettings>(settings);
+  const [dbUser, setDbUser] = useState('admin');
+  const [dbPass, setDbPass] = useState('tenuk-local-dev');
   const [dbProbe, setDbProbe] = useState<{ ok: boolean; msg: string } | null>(null);
   const [cipProbe, setCipProbe] = useState<CipanionProbeResult | null>(null);
   const [testingDb, setTestingDb] = useState(false);
@@ -37,6 +39,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const apply = (next: EngineSettings) => {
     setDraft(next);
     onSaveSettings(next);
+  };
+
+  const signInTapisaurus = async () => {
+    setTestingDb(true);
+    setDbProbe(null);
+    try {
+      const res = await TapisaurusMemoryEngine.login(draft.tapisaurusUrl, dbUser, dbPass);
+      if (res.ok && res.token) {
+        const next: EngineSettings = {
+          ...draft,
+          tapisaurusToken: res.token,
+          mode: 'tapisaurus',
+        };
+        apply(next);
+        setDbProbe({
+          ok: true,
+          msg: `Authenticated as ${dbUser} (${res.role ?? 'Admin'}) & switched to Live TapisaurusDB v0.5.0!`,
+        });
+      } else {
+        setDbProbe({ ok: false, msg: res.error || 'Authentication failed' });
+      }
+    } finally {
+      setTestingDb(false);
+    }
   };
 
   const testTapisaurus = async () => {
@@ -173,6 +199,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               placeholder="Optional JWT for production auth"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
             />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Username</label>
+            <input
+              value={dbUser}
+              onChange={(e) => setDbUser(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Password</label>
+            <input
+              type="password"
+              value={dbPass}
+              onChange={(e) => setDbPass(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
+            />
+          </div>
+          <div className="flex items-end">
+            <button
+              type="button"
+              disabled={testingDb}
+              onClick={() => void signInTapisaurus()}
+              className="w-full rounded-lg bg-teal-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer"
+            >
+              {testingDb ? 'Signing In...' : 'Sign In & Connect Live'}
+            </button>
           </div>
         </div>
 
