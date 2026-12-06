@@ -14,120 +14,87 @@ function cleanTitleFromFilename(name: string): string {
     .trim();
 }
 
-function unescapePdfLiteral(str: string): string {
-  return str
-    .replace(/\\n/g, '\n')
-    .replace(/\\r/g, '\r')
-    .replace(/\\t/g, '\t')
-    .replace(/\\\(/g, '(')
-    .replace(/\\\)/g, ')')
-    .replace(/\\\\/g, '\\');
-}
-
-function extractTextOperators(streamText: string): string {
-  const chunks: string[] = [];
-  // Extract BT ... ET text blocks
-  const blocks = streamText.match(/BT[\s\S]*?ET/g) ?? [streamText];
-  for (const block of blocks) {
-    // 1. Literal strings inside Tj: (Hello world) Tj
-    const tjMatches = block.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g);
-    for (const m of tjMatches) {
-      const decoded = unescapePdfLiteral(m[1]).trim();
-      if (decoded) chunks.push(decoded);
-    }
-
-    // 2. Arrays inside TJ: [(Hel) -10 (lo)] TJ
-    const tjArrMatches = block.matchAll(/\[([\s\S]*?)\]\s*TJ/g);
-    for (const m of tjArrMatches) {
-      const inner = m[1];
-      const parts: string[] = [];
-      const strs = inner.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g);
-      for (const s of strs) {
-        parts.push(unescapePdfLiteral(s[1]));
-      }
-      const joined = parts.join('').trim();
-      if (joined) chunks.push(joined);
-    }
-  }
-  return chunks.join(' ').replace(/\s+/g, ' ').trim();
-}
-
-async function inflateBytes(bytes: Uint8Array): Promise<Uint8Array | null> {
-  if (typeof DecompressionStream === 'undefined') return null;
-  for (const algo of ['deflate', 'deflate-raw'] as const) {
-    try {
-      const ds = new DecompressionStream(algo);
-      const writer = ds.writable.getWriter();
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      void writer.write(copy).then(() => writer.close());
-      const out = await new Response(ds.readable).arrayBuffer();
-      return new Uint8Array(out);
-    } catch {
-      // Try next zlib framing format
-    }
-  }
-  return null;
-}
-
 /**
- * Pure-browser PDF text extractor (supports uncompressed and FlateDecode streams via Web DecompressionStream).
- * Zero external dependencies, works offline inside Cloudflare Workers SPA.
+ * Full-fidelity PDF text extraction via lazy-loaded Mozilla PDF.js (`pdfjs-dist`).
+ * Properly decodes /ToUnicode CMaps, CIDFonts, ligatures (fi/fl), and skips all
+ * embedded binary images/font streams with zero external CDN calls.
  */
-async function extractPdfText(buffer: ArrayBuffer): Promise<{ text: string; warning?: string }> {
-  const bytes = new Uint8Array(buffer);
-  const latin1 = new TextDecoder('latin1').decode(bytes);
-  const extractedParts: string[] = [];
+async function extractPdfText(buffer: ArrayBuffer): Promise<{
+  text: string;
+  pageCount: number;
+  warning?: string;
+}> {
+  const [pdfjs, workerMod] = await Promise.all([
+    import('pdfjs-dist'),
+    import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+  ]);
+  pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
 
-  // Scan all PDF stream ... endstream blocks
-  let pos = 0;
-  while (pos < latin1.length) {
-    const sIdx = latin1.indexOf('stream', pos);
-    if (sIdx === -1) break;
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(buffer),
+    useSystemFonts: true,
+  });
+  const pdf = await loadingTask.promise;
+  const pageBlocks: string[] = [];
 
-    const headerWindow = latin1.slice(Math.max(0, sIdx - 320), sIdx);
-    const isFlate = headerWindow.includes('/FlateDecode');
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const content = await page.getTextContent();
+    const lines: string[] = [];
+    let currentLine = '';
+    let lastY: number | null = null;
 
-    let dataStart = sIdx + 6;
-    if (latin1[dataStart] === '\r' && latin1[dataStart + 1] === '\n') dataStart += 2;
-    else if (latin1[dataStart] === '\n' || latin1[dataStart] === '\r') dataStart += 1;
+    for (const rawItem of content.items) {
+      if (!('str' in rawItem)) continue;
+      const item = rawItem as { str: string; hasEOL?: boolean; transform?: number[] };
+      const str = item.str;
+      const y = Array.isArray(item.transform) ? item.transform[5] : null;
 
-    const eIdx = latin1.indexOf('endstream', dataStart);
-    if (eIdx === -1) break;
-
-    let dataEnd = eIdx;
-    if (dataEnd > dataStart && latin1[dataEnd - 1] === '\n') dataEnd -= 1;
-    if (dataEnd > dataStart && latin1[dataEnd - 1] === '\r') dataEnd -= 1;
-
-    const rawSlice = bytes.subarray(dataStart, dataEnd);
-    let streamStr = '';
-
-    if (isFlate) {
-      const inflated = await inflateBytes(rawSlice);
-      if (inflated) {
-        streamStr = new TextDecoder('latin1').decode(inflated);
+      if (lastY !== null && y !== null && Math.abs(y - lastY) > 4 && currentLine.trim()) {
+        lines.push(currentLine.trim());
+        currentLine = '';
       }
-    } else {
-      streamStr = latin1.slice(dataStart, dataEnd);
+
+      if (str) {
+        currentLine += currentLine && !currentLine.endsWith(' ') && !str.startsWith(' ') ? ` ${str}` : str;
+      }
+
+      if (item.hasEOL && currentLine.trim()) {
+        lines.push(currentLine.trim());
+        currentLine = '';
+      }
+      if (y !== null) lastY = y;
     }
 
-    if (streamStr && (streamStr.includes('Tj') || streamStr.includes('TJ'))) {
-      const text = extractTextOperators(streamStr);
-      if (text.length >= 2) extractedParts.push(text);
+    if (currentLine.trim()) {
+      lines.push(currentLine.trim());
     }
 
-    pos = eIdx + 9;
+    const pageText = lines
+      .join('\n')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    if (pageText) {
+      pageBlocks.push(pdf.numPages > 1 ? `## Page ${pageNum}\n\n${pageText}` : pageText);
+    }
   }
 
-  const combined = extractedParts.join('\n\n').trim();
+  const pageCount = pdf.numPages;
+  await loadingTask.destroy();
+
+  const combined = pageBlocks.join('\n\n').trim();
   if (combined.length < 20) {
     return {
-      text: combined || '(No selectable text stream found in this PDF — it may be a scanned image or custom-encoded CMap PDF. Paste text manually or edit below.)',
-      warning:
-        'Limited selectable text extracted from PDF (scanned image or custom font encoding). Review and edit the document in Vault if needed.',
+      text:
+        combined ||
+        '(No selectable text found in this PDF — this file appears to be a scanned image PDF. Use OCR or paste text manually.)',
+      pageCount,
+      warning: 'This PDF appears to be a scanned image without an embedded text layer.',
     };
   }
-  return { text: combined };
+  return { text: combined, pageCount };
 }
 
 function parseFrontmatter(raw: string): {
@@ -181,7 +148,7 @@ export async function parseUploadedFile(
 
   if (lower.endsWith('.pdf')) {
     const buf = await file.arrayBuffer();
-    const { text, warning } = await extractPdfText(buf);
+    const { text, pageCount, warning } = await extractPdfText(buf);
     return {
       fileName: file.name,
       warning,
@@ -193,7 +160,7 @@ export async function parseUploadedFile(
         tags: ['imported', 'pdf', department],
         validFrom: today,
         validTo: '9999-12-31',
-        content: `# ${fallbackTitle}\n\nImported from \`${file.name}\`.\n\n${text}`,
+        content: `# ${fallbackTitle}\n\nImported from \`${file.name}\` (${pageCount} page${pageCount === 1 ? '' : 's'}).\n\n${text}`,
       },
     };
   }
