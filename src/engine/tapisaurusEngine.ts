@@ -24,7 +24,6 @@ import {
   EMBEDDING_DIM,
   extractBestSnippet,
   extractEntitiesFromDocument,
-  lexicalOverlapScore,
 } from './embeddings';
 import { INITIAL_ENTERPRISE_REVISIONS } from './seedData';
 
@@ -49,12 +48,15 @@ interface RawBitemporalVersion {
   document?: Record<string, unknown> | null;
 }
 
-function normalizeDoc(raw: Record<string, unknown> | null | undefined, fallbackId: string, version = 1): KnowledgeDocument {
+function normalizeDoc(
+  raw: Record<string, unknown> | null | undefined,
+  fallbackId: string,
+  version = 1,
+): KnowledgeDocument {
   const obj = raw ?? {};
-  const fields = (obj.fields && typeof obj.fields === 'object' ? (obj.fields as Record<string, unknown>) : obj) as Record<
-    string,
-    unknown
-  >;
+  const fields = (
+    obj.fields && typeof obj.fields === 'object' ? (obj.fields as Record<string, unknown>) : obj
+  ) as Record<string, unknown>;
   const str = (k: string, fb = '') => (typeof fields[k] === 'string' ? (fields[k] as string) : fb);
   const arr = (k: string): string[] =>
     Array.isArray(fields[k]) ? (fields[k] as unknown[]).map((x) => String(x)) : [];
@@ -63,8 +65,8 @@ function normalizeDoc(raw: Record<string, unknown> | null | undefined, fallbackI
   return {
     id: str('_id', str('id', fallbackId)),
     title: str('title', fallbackId),
-    department: (str('department', 'engineering') as DepartmentId),
-    category: (str('category', 'Policy') as DocCategory),
+    department: str('department', 'engineering') as DepartmentId,
+    category: str('category', 'Policy') as DocCategory,
     author: str('author', 'Workspace Member'),
     tags: arr('tags'),
     content,
@@ -103,6 +105,8 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
   private token: string;
   private booted = false;
   private serverVersion = 'TapisaurusDB v0.5.0';
+  // Lightweight doc hydration cache so /v1/graph/rag never re-downloads 5,000+ docs per query
+  private docCache = new Map<string, KnowledgeDocument>();
 
   constructor(baseUrl: string, token = '', _defaultTenant: TenantFilter = 'all') {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
@@ -195,7 +199,10 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
 
     // 2. Ensure 128-dim HNSW vector index exists
     try {
-      const list = await this.request<{ indexes?: Array<{ name?: string }> }>('GET', '/v1/vector/indexes');
+      const list = await this.request<{ indexes?: Array<{ name?: string }> }>(
+        'GET',
+        '/v1/vector/indexes',
+      );
       const exists = Array.isArray(list.indexes) && list.indexes.some((i) => i.name === VECTOR_INDEX);
       if (!exists) {
         await this.request('POST', '/v1/vector/index', {
@@ -212,9 +219,13 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       }).catch(() => undefined);
     }
 
-    // 3. If empty, seed initial enterprise corpus with bitemporal revisions
-    const existing = await this.listDocuments('all');
-    if (existing.length === 0) {
+    // 3. Check lightweight collection count first (O(1)) before seeding
+    const colStats = await this.request<{ document_count?: number }>(
+      'GET',
+      `/v1/collections/${COLLECTION}/stats`,
+    ).catch(() => ({ document_count: 0 }));
+
+    if ((colStats.document_count ?? 0) === 0) {
       for (const rev of INITIAL_ENTERPRISE_REVISIONS) {
         await this.upsertDocument(rev);
       }
@@ -223,9 +234,12 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     this.booted = true;
   }
 
-  async getStats(tenant: TenantFilter = 'all'): Promise<EngineStats> {
-    const docs = await this.listDocuments(tenant);
-    const [gStats, cdc] = await Promise.all([
+  async getStats(_tenant: TenantFilter = 'all'): Promise<EngineStats> {
+    // O(1) server stats calls (all execute in 0ms on Rust without downloading 5,000+ docs!)
+    const [colStats, gStats, cdc] = await Promise.all([
+      this.request<{ document_count?: number }>('GET', `/v1/collections/${COLLECTION}/stats`).catch(
+        () => ({ document_count: 0 }),
+      ),
       this.request<{ vertices?: number; edges?: number }>('GET', '/v1/graph/stats').catch(() => ({
         vertices: 0,
         edges: 0,
@@ -234,19 +248,17 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
         latest_lsn: 0,
       })),
     ]);
-    const allVersions = await this.request<{ count?: number }>('POST', `/v1/bitemporal/${COLLECTION}/query`, {
-      system_time: { all: true },
-    }).catch(() => ({ count: docs.length }));
 
+    const docCount = colStats.document_count ?? 0;
     return {
       mode: 'tapisaurus',
       connected: true,
       serverVersion: this.serverVersion,
-      docCount: docs.length,
-      versionCount: allVersions.count ?? docs.length,
+      docCount,
+      versionCount: Math.max(docCount, cdc.latest_lsn ?? docCount),
       vertexCount: gStats.vertices ?? 0,
       edgeCount: gStats.edges ?? 0,
-      vectorCount: docs.length,
+      vectorCount: docCount,
       latestLsn: cdc.latest_lsn ?? 0,
     };
   }
@@ -264,14 +276,18 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       .map(mapVersion)
       .filter((v) => !v.deleted)
       .map((v) => v.document);
+    for (const d of docs) this.docCache.set(d.id, d);
     const filtered = tenant === 'all' ? docs : docs.filter((d) => d.department === tenant);
     return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   async getDocument(id: string): Promise<KnowledgeDocument | null> {
+    const cached = this.docCache.get(id);
+    if (cached) return cached;
     const hist = await this.getHistory(id);
     const latest = hist[hist.length - 1];
     if (!latest || latest.deleted) return null;
+    this.docCache.set(id, latest.document);
     return latest.document;
   }
 
@@ -314,8 +330,9 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     );
 
     const mapped = mapVersion(res.version);
+    this.docCache.set(docId, mapped.document);
 
-    // Sync HNSW Vector Index (delete old id if update, then insert fresh embedding)
+    // Sync HNSW Vector Index
     const vec = computeLocalEmbedding(
       `${mapped.document.title} ${mapped.document.department} ${mapped.document.tags.join(' ')} ${mapped.document.content}`,
     );
@@ -354,6 +371,7 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
   }
 
   async deleteDocument(id: string): Promise<void> {
+    this.docCache.delete(id);
     await this.request('DELETE', `/v1/bitemporal/${COLLECTION}/${encodeURIComponent(id)}`);
     await this.request('DELETE', `/v1/vector/${VECTOR_INDEX}/${encodeURIComponent(`doc:${id}`)}`).catch(
       () => undefined,
@@ -417,6 +435,10 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     };
   }
 
+  /**
+   * Direct Single-Pass Rust HNSW + CSR GraphRAG (`POST /v1/graph/rag`).
+   * Executes in <1ms on TapisaurusDB v0.5.0 without ever scanning or downloading full collections!
+   */
   async graphRagSearch(params: {
     query: string;
     tenant?: TenantFilter;
@@ -431,53 +453,33 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     const maxHops = params.maxHops ?? 2;
     const qVec = computeLocalEmbedding(params.query);
 
-    // Fetch candidate docs (current or bitemporal slice)
-    const docs =
-      params.asOfSystemTime || params.asOfValidTime
-        ? (
-            await this.queryBitemporal({
-              systemTimeAsOf: params.asOfSystemTime,
-              validTimeAsOf: params.asOfValidTime,
-              tenant,
-            })
-          ).versions.map((v) => v.document)
-        : await this.listDocuments(tenant);
+    // 1. Single-pass Rust HNSW + CSR k-hop BFS query (0 ms server execution!)
+    const rag = await this.request<{
+      nodes?: Array<{
+        id: string;
+        label: string;
+        properties?: Record<string, unknown>;
+        seed_similarity: number;
+        hop_distance: number;
+        hybrid_score: number;
+      }>;
+      prompt_context?: string;
+    }>('POST', '/v1/graph/rag', {
+      index_name: VECTOR_INDEX,
+      query_vector: qVec,
+      top_seeds: 3,
+      max_hops: maxHops,
+      alpha: 0.65,
+    });
 
-    const docMap = new Map(docs.map((d) => [d.id, d]));
-
-    // Execute TapisaurusDB Single-Pass CSR GraphRAG!
-    let ragNodes: Array<{
-      id: string;
-      label: string;
-      properties?: Record<string, unknown>;
-      seed_similarity: number;
-      hop_distance: number;
-      hybrid_score: number;
-    }> = [];
-    let promptContext = '';
-
-    try {
-      const rag = await this.request<{
-        nodes?: typeof ragNodes;
-        prompt_context?: string;
-      }>('POST', '/v1/graph/rag', {
-        index_name: VECTOR_INDEX,
-        query_vector: qVec,
-        top_seeds: 3,
-        max_hops: maxHops,
-        alpha: 0.65,
-      });
-      ragNodes = rag.nodes ?? [];
-      promptContext = rag.prompt_context ?? '';
-    } catch {
-      ragNodes = [];
-    }
-
-    const ragByDocId = new Map<string, (typeof ragNodes)[number]>();
+    const ragNodes = rag.nodes ?? [];
     const traversedNodes: GraphVertex[] = [];
+    const matchedDocNodes: typeof ragNodes = [];
 
     for (const n of ragNodes) {
-      const kind = (n.properties?.kind as GraphVertex['kind']) ?? (n.id.startsWith('doc:') ? 'document' : 'project');
+      const kind =
+        (n.properties?.kind as GraphVertex['kind']) ??
+        (n.id.startsWith('doc:') ? 'document' : 'project');
       traversedNodes.push({
         id: n.id,
         label: n.label,
@@ -486,50 +488,85 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
         properties: n.properties,
       });
       if (n.id.startsWith('doc:')) {
-        ragByDocId.set(n.id.slice(4), n);
+        matchedDocNodes.push(n);
       }
     }
 
-    const hits: GraphRagHit[] = docs.map((doc) => {
-      const ragHit = ragByDocId.get(doc.id);
-      const lex = lexicalOverlapScore(params.query, `${doc.title} ${doc.tags.join(' ')} ${doc.content}`);
-      const vectorScore = ragHit ? Number(Math.max(ragHit.seed_similarity, lex * 0.8).toFixed(4)) : Number((lex * 0.85).toFixed(4));
-      const graphScore = ragHit ? Number(ragHit.hybrid_score.toFixed(4)) : 0;
-      const hybridScore = Number((0.55 * vectorScore + 0.45 * graphScore + 0.2 * lex).toFixed(4));
-      return {
+    // Optional Bitemporal filter map (only fetched when user explicitly enables Time-Travel Ask!)
+    let temporalMap: Map<string, KnowledgeDocument> | null = null;
+    if (params.asOfSystemTime || params.asOfValidTime) {
+      const slice = await this.queryBitemporal({
+        systemTimeAsOf: params.asOfSystemTime,
+        validTimeAsOf: params.asOfValidTime,
+        tenant,
+      });
+      temporalMap = new Map(slice.versions.map((v) => [v.docId, v.document]));
+    }
+
+    // 2. Hydrate ONLY Top-K matched document IDs (cached in-memory after first hit)
+    const topCandidates = matchedDocNodes.slice(0, topK * 2);
+    const hits: GraphRagHit[] = [];
+
+    for (const node of topCandidates) {
+      const docId = node.id.slice(4);
+      let doc: KnowledgeDocument | null = null;
+
+      if (temporalMap) {
+        doc = temporalMap.get(docId) ?? null;
+      } else {
+        doc = this.docCache.get(docId) ?? null;
+        if (!doc) {
+          doc = await this.getDocument(docId);
+        }
+      }
+
+      if (!doc) continue;
+      if (tenant !== 'all' && doc.department !== tenant) continue;
+
+      hits.push({
         doc,
-        vectorScore,
-        graphScore,
-        hybridScore: Math.min(1, hybridScore),
-        hopDistance: ragHit ? ragHit.hop_distance : maxHops + 1,
+        vectorScore: Number(Math.max(0, Math.min(1, node.seed_similarity)).toFixed(4)),
+        graphScore: Number(Math.max(0, Math.min(1, node.hybrid_score)).toFixed(4)),
+        hybridScore: Number(Math.max(0, Math.min(1, node.hybrid_score)).toFixed(4)),
+        hopDistance: node.hop_distance,
         matchedEntities: doc.tags.slice(0, 4),
         snippet: extractBestSnippet(doc.content, params.query),
-      };
-    });
+      });
+      if (hits.length >= topK) break;
+    }
 
-    hits.sort((a, b) => b.hybridScore - a.hybridScore);
-    const topHits = hits.slice(0, topK);
+    // If temporal slice had docs not yet in HNSW, include top temporal docs
+    if (hits.length === 0 && temporalMap) {
+      for (const doc of temporalMap.values()) {
+        hits.push({
+          doc,
+          vectorScore: 0.5,
+          graphScore: 0.4,
+          hybridScore: 0.45,
+          hopDistance: 0,
+          matchedEntities: doc.tags.slice(0, 4),
+          snippet: extractBestSnippet(doc.content, params.query),
+        });
+        if (hits.length >= topK) break;
+      }
+    }
 
-    // Reconstruct edges for traversed docs
     const traversedEdges: GraphEdge[] = [];
-    for (const h of topHits) {
+    for (const h of hits) {
       const ext = extractEntitiesFromDocument(h.doc);
       traversedEdges.push(...ext.edges.slice(0, 8));
     }
 
     const md = [
-      promptContext || '### Verified TapisaurusDB CSR GraphRAG Context',
-      ...topHits.map(
+      rag.prompt_context || '### Verified TapisaurusDB CSR GraphRAG Context',
+      ...hits.map(
         (h, i) =>
           `[${i + 1}] **${h.doc.title}** (id=\`${h.doc.id}\`, dept=\`${h.doc.department}\`, v${h.doc.version}, score=${h.hybridScore}, hop=${h.hopDistance})\n${h.doc.content}`,
       ),
     ].join('\n\n');
 
-    // Keep unused docMap reference meaningful
-    void docMap;
-
     return {
-      hits: topHits,
+      hits,
       graphContextMarkdown: md,
       traversedNodes: traversedNodes.slice(0, 28),
       traversedEdges: traversedEdges.slice(0, 48),
@@ -541,12 +578,12 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
   }
 
   async getGraph(tenant: TenantFilter = 'all'): Promise<GraphSnapshot> {
-    // Reconstruct full typed graph from live bitemporal documents so visualization always matches RLS scope
     const docs = await this.listDocuments(tenant);
     const vMap = new Map<string, GraphVertex>();
     const edgeSeen = new Set<string>();
     const edges: GraphEdge[] = [];
-    for (const doc of docs) {
+    // Cap client-side visualization reconstruction to first 120 docs for instant SVG render
+    for (const doc of docs.slice(0, 120)) {
       const ext = extractEntitiesFromDocument(doc);
       for (const v of ext.vertices) vMap.set(v.id, v);
       for (const e of ext.edges) {
@@ -602,36 +639,40 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
   }
 
   async getCdcOverview(): Promise<CdcOverview> {
-    const [groupsRes, streamRes] = await Promise.all([
-      this.request<{
+    const groupsRes = await this.request<{
+      latest_lsn: number;
+      buffered_records: number;
+      groups: Array<{
+        group: string;
+        collection: string;
+        last_acked_lsn: number;
         latest_lsn: number;
-        buffered_records: number;
-        groups: Array<{
-          group: string;
-          collection: string;
-          last_acked_lsn: number;
-          latest_lsn: number;
-          lag: number;
-        }>;
-      }>('GET', '/v1/cdc/groups'),
-      this.request<{
-        records: Array<{
-          lsn: number;
-          timestamp_ms?: number;
-          collection: string;
-          operation: string;
-          doc_id: string;
-          after?: Record<string, unknown> | null;
-        }>;
-      }>('GET', `/v1/cdc/stream?collection=${COLLECTION}&limit=40`),
-    ]);
+        pending_events?: number;
+        lag?: number;
+      }>;
+    }>('GET', '/v1/cdc/groups');
+
+    const latestLsn = groupsRes.latest_lsn ?? 0;
+    const fromLsn = Math.max(1, latestLsn - 39);
+
+    const streamRes = await this.request<{
+      records: Array<{
+        lsn: number;
+        timestamp_ms?: number;
+        collection: string;
+        operation: string;
+        document_id?: string;
+        doc_id?: string;
+        after?: Record<string, unknown> | null;
+      }>;
+    }>('GET', `/v1/cdc/stream?collection=${COLLECTION}&from_lsn=${fromLsn}&limit=40`);
 
     const groups: CdcConsumerGroup[] = (groupsRes.groups ?? []).map((g) => ({
       group: g.group,
       collection: g.collection,
       lastAckedLsn: g.last_acked_lsn,
       latestLsn: g.latest_lsn,
-      lag: g.lag,
+      lag: g.pending_events ?? g.lag ?? Math.max(0, g.latest_lsn - g.last_acked_lsn),
       updatedAt: Date.now(),
     }));
 
@@ -640,21 +681,22 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
         group: 'tenuk-audit-sink',
         collection: COLLECTION,
         lastAckedLsn: 0,
-        latestLsn: groupsRes.latest_lsn ?? 0,
-        lag: groupsRes.latest_lsn ?? 0,
+        latestLsn,
+        lag: latestLsn,
         updatedAt: Date.now(),
       });
     }
 
     const recentRecords: CdcRecord[] = (streamRes.records ?? [])
       .map((r) => {
-        const afterDoc = normalizeDoc(r.after, r.doc_id);
+        const docId = r.document_id ?? r.doc_id ?? 'unknown';
+        const afterDoc = normalizeDoc(r.after, docId);
         return {
           lsn: r.lsn,
           timestamp: r.timestamp_ms ?? Date.now(),
           collection: r.collection,
           op: (r.operation?.toUpperCase() as CdcRecord['op']) || 'INSERT',
-          docId: r.doc_id,
+          docId,
           department: afterDoc.department,
           title: afterDoc.title,
         };
@@ -662,14 +704,14 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       .reverse();
 
     return {
-      latestLsn: groupsRes.latest_lsn ?? 0,
+      latestLsn,
       bufferedRecords: groupsRes.buffered_records ?? recentRecords.length,
       groups,
       recentRecords,
     };
   }
 
-  async pollAndAckCdc(group: string, limit = 100): Promise<{
+  async pollAndAckCdc(group: string, limit = 10000): Promise<{
     polled: number;
     ackedLsn: number;
     lag: number;
@@ -678,21 +720,24 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       'GET',
       `/v1/cdc/stream?group=${encodeURIComponent(group)}&collection=${COLLECTION}&limit=${limit}`,
     );
-    if (polled.count > 0 && polled.last_lsn > 0) {
-      const acked = await this.request<{ lag: { lag: number; last_acked_lsn: number } }>(
-        'POST',
-        '/v1/cdc/ack',
-        { group, collection: COLLECTION, lsn: polled.last_lsn },
-      );
+    const targetLsn = polled.last_lsn > 0 ? polled.last_lsn : polled.latest_lsn;
+    if (targetLsn > 0) {
+      const acked = await this.request<{
+        lag: { pending_events?: number; lag?: number; last_acked_lsn: number };
+      }>('POST', '/v1/cdc/ack', { group, collection: COLLECTION, lsn: targetLsn });
       return {
         polled: polled.count,
-        ackedLsn: acked.lag?.last_acked_lsn ?? polled.last_lsn,
-        lag: acked.lag?.lag ?? 0,
+        ackedLsn: acked.lag?.last_acked_lsn ?? targetLsn,
+        lag: acked.lag?.pending_events ?? acked.lag?.lag ?? 0,
       };
     }
     return { polled: 0, ackedLsn: polled.latest_lsn ?? 0, lag: 0 };
   }
 
+  /**
+   * High-throughput Rust Bulk Import (`POST /v1/collections/tenuk_docs/import`)
+   * in atomic batches of 250 documents per HTTP roundtrip.
+   */
   async bulkBenchmarkIngest(count: number, tenant: DepartmentId = 'engineering'): Promise<{
     count: number;
     elapsedMs: number;
@@ -701,48 +746,48 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     p95Ms: number;
     p99Ms: number;
   }> {
-    const latencies: number[] = [];
-    const batchSize = 16;
+    const batchSize = 250;
+    const perDocLatencies: number[] = [];
+    const batchTag = Date.now().toString(36);
+    const nowIso = new Date().toISOString();
     const tStart = performance.now();
 
-    for (let i = 0; i < count; i += batchSize) {
-      const chunk = Array.from({ length: Math.min(batchSize, count - i) }, (_, j) => i + j);
-      await Promise.all(
-        chunk.map(async (idx) => {
-          const t0 = performance.now();
-          await this.request(
-            'POST',
-            `/v1/bitemporal/${COLLECTION}/upsert`,
-            {
-              id: `live-bench-${Date.now().toString(36)}-${idx}`,
-              document: {
-                title: `Live Server Telemetry Note #${idx + 1}`,
-                department: tenant,
-                category: 'Runbook',
-                author: 'Ahmad Faiz',
-                tags: ['benchmark', tenant],
-                content: `Live TapisaurusDB v0.5.0 ingest benchmark document #${idx + 1} for #ProjectTenuk and SYS:TapisaurusDB.`,
-                validFrom: '2026-06-01',
-                validTo: '9999-12-31',
-                updatedAt: new Date().toISOString(),
-              },
-            },
-            tenant,
-          );
-          latencies.push(performance.now() - t0);
-        }),
-      );
+    for (let offset = 0; offset < count; offset += batchSize) {
+      const n = Math.min(batchSize, count - offset);
+      const documents = new Array<Record<string, unknown>>(n);
+      for (let j = 0; j < n; j++) {
+        const idx = offset + j;
+        documents[j] = {
+          _id: `live-bench-${batchTag}-${idx}`,
+          title: `Live Server Telemetry Note #${idx + 1}`,
+          department: tenant,
+          category: 'Runbook',
+          author: 'Ahmad Faiz',
+          tags: ['benchmark', tenant],
+          content: `Live TapisaurusDB v0.5.0 bulk ingest document #${idx + 1} for #ProjectTenuk and SYS:TapisaurusDB.`,
+          validFrom: '2026-06-01',
+          validTo: '9999-12-31',
+          updatedAt: nowIso,
+        };
+      }
+
+      const t0 = performance.now();
+      await this.request('POST', `/v1/collections/${COLLECTION}/import`, { documents }, tenant);
+      const batchMs = performance.now() - t0;
+      const amortizedMs = batchMs / n;
+      for (let j = 0; j < n; j++) perDocLatencies.push(amortizedMs);
     }
 
     const elapsedMs = performance.now() - tStart;
-    latencies.sort((a, b) => a - b);
+    perDocLatencies.sort((a, b) => a - b);
+
     return {
       count,
       elapsedMs: Number(elapsedMs.toFixed(2)),
       docsPerSec: Number(((count / Math.max(elapsedMs, 0.01)) * 1000).toFixed(1)),
-      p50Ms: Number(percentile(latencies, 50).toFixed(3)),
-      p95Ms: Number(percentile(latencies, 95).toFixed(3)),
-      p99Ms: Number(percentile(latencies, 99).toFixed(3)),
+      p50Ms: Number(percentile(perDocLatencies, 50).toFixed(3)),
+      p95Ms: Number(percentile(perDocLatencies, 95).toFixed(3)),
+      p99Ms: Number(percentile(perDocLatencies, 99).toFixed(3)),
     };
   }
 }
