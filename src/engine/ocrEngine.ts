@@ -303,7 +303,7 @@ export async function runCloudVisionOcr(params: {
   }
   const t0 = performance.now();
   const blocks: string[] = [];
-  let usedModel = '@cf/google/gemma-3-12b-it';
+  let usedModel = '@cf/meta/llama-4-scout-17b-16e-instruct';
 
   for (let i = 0; i < params.pages.length; i++) {
     const page = params.pages[i];

@@ -22,8 +22,8 @@ interface OcrRequestBody {
 }
 
 const OCR_VISION_MODELS = [
-  '@cf/google/gemma-3-12b-it',
   '@cf/meta/llama-4-scout-17b-16e-instruct',
+  '@cf/google/gemma-3-12b-it',
 ] as const;
 
 const ALLOWED_CHAT_MODELS = new Set([
