@@ -15,22 +15,26 @@ import type {
   EngineSettings,
   KnowledgeDocument,
   MemoryEngine,
+  WorkspaceOption,
 } from '../types/memory';
 import { MarkdownView } from './MarkdownView';
 
 interface VaultViewProps {
   engine: MemoryEngine;
   settings: EngineSettings;
+  workspaces: WorkspaceOption[];
+  onCreateWorkspace: (label: string) => string | null;
   initialDocId?: string | null;
   onDataChanged: () => void;
 }
 
-const DEPARTMENTS: DepartmentId[] = ['engineering', 'finance', 'hr', 'executive'];
 const CATEGORIES: DocCategory[] = ['Policy', 'Architecture', 'Runbook', 'Decision', 'Meeting'];
 
 export const VaultView: React.FC<VaultViewProps> = ({
   engine,
   settings,
+  workspaces,
+  onCreateWorkspace,
   initialDocId,
   onDataChanged,
 }) => {
@@ -48,7 +52,10 @@ export const VaultView: React.FC<VaultViewProps> = ({
   // Form state
   const [formId, setFormId] = useState<string | undefined>(undefined);
   const [title, setTitle] = useState('');
-  const [department, setDepartment] = useState<DepartmentId>('engineering');
+  const [department, setDepartment] = useState<DepartmentId>(
+    workspaces[0]?.id ?? 'engineering',
+  );
+  const [newDeptName, setNewDeptName] = useState('');
   const [category, setCategory] = useState<DocCategory>('Policy');
   const [author, setAuthor] = useState('Ahmad Faiz');
   const [tagsText, setTagsText] = useState('');
@@ -163,7 +170,8 @@ export const VaultView: React.FC<VaultViewProps> = ({
     let lastDocId: string | null = null;
     const warnings: string[] = [];
     try {
-      const targetDept: DepartmentId = settings.tenant === 'all' ? 'engineering' : settings.tenant;
+      const targetDept: DepartmentId =
+        settings.tenant === 'all' ? (workspaces[0]?.id ?? 'engineering') : settings.tenant;
       for (const file of files) {
         const parsed = await parseUploadedFile(file, targetDept, 'Policy');
         if (parsed.warning) warnings.push(`${file.name}: ${parsed.warning}`);
@@ -242,7 +250,13 @@ export const VaultView: React.FC<VaultViewProps> = ({
           >
             <UploadSimple size={15} className="text-teal-600 shrink-0" />
             <span>
-              {uploading ? 'Indexing uploaded files...' : 'Drop or Upload .md, .txt, .pdf'}
+              {uploading
+                ? 'Indexing uploaded files...'
+                : `Drop or Upload .md, .txt, .pdf${
+                    settings.tenant !== 'all'
+                      ? ` → ${workspaces.find((w) => w.id === settings.tenant)?.label ?? settings.tenant}`
+                      : ''
+                  }`}
             </span>
             <input
               type="file"
@@ -352,19 +366,38 @@ export const VaultView: React.FC<VaultViewProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Department (RLS Tenant)
+                  Workspace / Department (RLS Tenant)
                 </label>
-                <select
-                  value={department}
-                  onChange={(e) => setDepartment(e.target.value as DepartmentId)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
-                >
-                  {DEPARTMENTS.map((d) => (
-                    <option key={d} value={d}>
-                      {d}
-                    </option>
-                  ))}
-                </select>
+                <div className="flex gap-1.5">
+                  <select
+                    value={department}
+                    onChange={(e) => setDepartment(e.target.value)}
+                    className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                  >
+                    {workspaces.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={newDeptName}
+                    onChange={(e) => setNewDeptName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newDeptName.trim()) {
+                        e.preventDefault();
+                        const created = onCreateWorkspace(newDeptName);
+                        if (created) {
+                          setDepartment(created);
+                          setNewDeptName('');
+                        }
+                      }
+                    }}
+                    placeholder="+ New..."
+                    title="Type a new workspace name and press Enter"
+                    className="w-28 rounded-lg border border-slate-300 px-2.5 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                  />
+                </div>
               </div>
 
               <div>

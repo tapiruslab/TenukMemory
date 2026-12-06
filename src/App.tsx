@@ -7,9 +7,11 @@ import {
   Gauge,
   GearSix,
   Graph,
+  Plus,
   ShieldCheck,
   Sparkle,
   WarningCircle,
+  X,
 } from '@phosphor-icons/react';
 import { AskView } from './components/AskView';
 import { GraphView } from './components/GraphView';
@@ -17,18 +19,18 @@ import { OpsLabView } from './components/OpsLabView';
 import { SettingsView } from './components/SettingsView';
 import { TimeTravelView } from './components/TimeTravelView';
 import { VaultView } from './components/VaultView';
-import { createMemoryEngine, loadSettings, saveSettings } from './engine';
-import type { EngineSettings, EngineStats, TenantFilter } from './types/memory';
+import {
+  createMemoryEngine,
+  formatWorkspaceLabel,
+  loadSettings,
+  saveSettings,
+  slugifyWorkspace,
+} from './engine';
+import type { EngineSettings, EngineStats, TenantFilter, WorkspaceOption } from './types/memory';
 
 type TabId = 'ask' | 'vault' | 'graph' | 'timetravel' | 'ops' | 'settings';
 
-const TENANT_OPTIONS: Array<{ id: TenantFilter; label: string }> = [
-  { id: 'all', label: 'All Departments' },
-  { id: 'engineering', label: 'Engineering' },
-  { id: 'finance', label: 'Finance & Legal' },
-  { id: 'hr', label: 'HR & People' },
-  { id: 'executive', label: 'Executive' },
-];
+const FALLBACK_WORKSPACE_IDS = ['engineering', 'finance', 'hr', 'executive'];
 
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<EngineSettings>(() => loadSettings());
@@ -39,6 +41,9 @@ export const App: React.FC = () => {
   });
   const [vaultDocId, setVaultDocId] = useState<string | null>(null);
   const [stats, setStats] = useState<EngineStats | null>(null);
+  const [discoveredDepts, setDiscoveredDepts] = useState<string[]>([]);
+  const [addingWs, setAddingWs] = useState(false);
+  const [newWsInput, setNewWsInput] = useState('');
   const [engineReady, setEngineReady] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
 
@@ -59,6 +64,42 @@ export const App: React.FC = () => {
     saveSettings(next);
   };
 
+  const workspaces = useMemo<WorkspaceOption[]>(() => {
+    const map = new Map<string, WorkspaceOption>();
+    for (const w of settings.customWorkspaces) {
+      map.set(w.id, w);
+    }
+    for (const id of discoveredDepts) {
+      if (!map.has(id)) {
+        map.set(id, { id, label: formatWorkspaceLabel(id, settings.customWorkspaces) });
+      }
+    }
+    if (map.size === 0) {
+      for (const id of FALLBACK_WORKSPACE_IDS) {
+        map.set(id, { id, label: formatWorkspaceLabel(id, settings.customWorkspaces) });
+      }
+    }
+    if (settings.tenant !== 'all' && !map.has(settings.tenant)) {
+      map.set(settings.tenant, {
+        id: settings.tenant,
+        label: formatWorkspaceLabel(settings.tenant, settings.customWorkspaces),
+      });
+    }
+    return Array.from(map.values());
+  }, [settings.customWorkspaces, settings.tenant, discoveredDepts]);
+
+  const handleCreateWorkspace = (rawLabel: string): string | null => {
+    const label = rawLabel.trim();
+    const id = slugifyWorkspace(label);
+    if (!id) return null;
+    const exists = settings.customWorkspaces.some((w) => w.id === id);
+    const nextCustom = exists
+      ? settings.customWorkspaces
+      : [...settings.customWorkspaces, { id, label }];
+    handleSaveSettings({ ...settings, customWorkspaces: nextCustom, tenant: id });
+    return id;
+  };
+
   const refreshStats = useCallback(async () => {
     try {
       const s = await engine.getStats(settings.tenant);
@@ -74,7 +115,16 @@ export const App: React.FC = () => {
     setEngineError(null);
     void engine
       .init()
-      .then(() => engine.getStats(settings.tenant))
+      .then(async () => {
+        const s = await engine.getStats(settings.tenant);
+        // Discover dynamic workspace/department IDs from docs (skip full scan if huge live collection)
+        if (s.docCount <= 500 || engine.mode === 'local') {
+          const allDocs = await engine.listDocuments('all');
+          const uniq = Array.from(new Set(allDocs.map((d) => d.department).filter(Boolean)));
+          if (!cancelled) setDiscoveredDepts(uniq);
+        }
+        return s;
+      })
       .then((s) => {
         if (cancelled) return;
         setStats(s);
@@ -227,22 +277,58 @@ export const App: React.FC = () => {
             </button>
           </div>
 
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex items-center gap-2 text-xs relative">
             <ShieldCheck size={15} className="text-teal-600" />
-            <span className="text-slate-500 font-medium hidden sm:inline">RLS Scope:</span>
+            <span className="text-slate-500 font-medium hidden sm:inline">Workspace / RLS:</span>
             <select
               value={settings.tenant}
               onChange={(e) =>
                 handleSaveSettings({ ...settings, tenant: e.target.value as TenantFilter })
               }
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 focus:border-teal-600 focus:outline-none"
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 focus:border-teal-600 focus:outline-none max-w-[180px]"
             >
-              {TENANT_OPTIONS.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.label}
+              <option value="all">All Workspaces</option>
+              {workspaces.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.label}
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              onClick={() => setAddingWs((v) => !v)}
+              title="Create new Workspace / Department"
+              className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white p-1 text-slate-600 hover:border-teal-600 hover:text-teal-700 cursor-pointer"
+            >
+              {addingWs ? <X size={14} weight="bold" /> : <Plus size={14} weight="bold" />}
+            </button>
+
+            {addingWs && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (handleCreateWorkspace(newWsInput)) {
+                    setNewWsInput('');
+                    setAddingWs(false);
+                  }
+                }}
+                className="absolute right-0 top-9 z-30 flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-2 shadow-lg"
+              >
+                <input
+                  autoFocus
+                  value={newWsInput}
+                  onChange={(e) => setNewWsInput(e.target.value)}
+                  placeholder="e.g. USIM Postgraduate"
+                  className="w-44 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:border-teal-600 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-teal-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+                >
+                  Add
+                </button>
+              </form>
+            )}
           </div>
         </header>
 
@@ -283,6 +369,8 @@ export const App: React.FC = () => {
                 <VaultView
                   engine={engine}
                   settings={settings}
+                  workspaces={workspaces}
+                  onCreateWorkspace={handleCreateWorkspace}
                   initialDocId={vaultDocId}
                   onDataChanged={() => {
                     void refreshStats();

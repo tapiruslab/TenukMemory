@@ -1,5 +1,10 @@
-export type DepartmentId = 'engineering' | 'finance' | 'hr' | 'executive';
-export type TenantFilter = DepartmentId | 'all';
+export type DepartmentId = string;
+export type TenantFilter = string; // 'all' or any workspace/department slug
+
+export interface WorkspaceOption {
+  id: string;
+  label: string;
+}
 
 export type DocCategory = 'Policy' | 'Architecture' | 'Runbook' | 'Decision' | 'Meeting';
 
@@ -130,6 +135,7 @@ export interface EngineSettings {
   tapisaurusUrl: string;
   tapisaurusToken: string;
   tenant: TenantFilter;
+  customWorkspaces: WorkspaceOption[];
   aiProvider: AiProviderId;
   workersAiModel: string;
   cipanionUrl: string;

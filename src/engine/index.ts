@@ -1,14 +1,42 @@
-import type { EngineSettings, MemoryEngine } from '../types/memory';
+import type { EngineSettings, MemoryEngine, WorkspaceOption } from '../types/memory';
 import { LocalMemoryEngine } from './localEngine';
 import { TapisaurusMemoryEngine } from './tapisaurusEngine';
 
 const SETTINGS_KEY = 'tenuk_memory_settings_v1';
+
+export const BUILTIN_WORKSPACE_LABELS: Record<string, string> = {
+  engineering: 'Engineering',
+  finance: 'Finance & Legal',
+  hr: 'HR & People',
+  executive: 'Executive',
+};
+
+export function slugifyWorkspace(label: string): string {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 40);
+}
+
+export function formatWorkspaceLabel(id: string, custom: WorkspaceOption[] = []): string {
+  const found = custom.find((w) => w.id === id);
+  if (found) return found.label;
+  if (BUILTIN_WORKSPACE_LABELS[id]) return BUILTIN_WORKSPACE_LABELS[id];
+  return id
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
 
 export const DEFAULT_SETTINGS: EngineSettings = {
   mode: 'local',
   tapisaurusUrl: 'http://127.0.0.1:27018',
   tapisaurusToken: '',
   tenant: 'all',
+  customWorkspaces: [],
   aiProvider: 'workers-ai',
   workersAiModel: '@cf/meta/llama-3.1-8b-instruct-fast',
   cipanionUrl: 'http://127.0.0.1:11434',
@@ -22,7 +50,12 @@ export function loadSettings(): EngineSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<EngineSettings>) };
+    const parsed = JSON.parse(raw) as Partial<EngineSettings>;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      customWorkspaces: Array.isArray(parsed.customWorkspaces) ? parsed.customWorkspaces : [],
+    };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
