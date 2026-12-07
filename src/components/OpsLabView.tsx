@@ -48,6 +48,10 @@ interface IngestBenchResult {
   p50Ms: number;
   p95Ms: number;
   p99Ms: number;
+  inMemoryMs?: number;
+  flushMs?: number;
+  tapirBytes?: number;
+  executionPath?: string;
 }
 
 interface QueryBenchResult {
@@ -102,6 +106,8 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
   // Suite 5: Concurrent Multi-Client Load
   const [concWorkers, setConcWorkers] = useState(8);
   const [concQueries, setConcQueries] = useState(200);
+  const [concBypassCache, setConcBypassCache] = useState(false);
+  const [concUniquePrompts, setConcUniquePrompts] = useState(false);
   const [concRes, setConcRes] = useState<ConcurrentLoadResult | null>(null);
 
   // Suite 6: Mixed Read/Write YCSB (70/20/10)
@@ -122,6 +128,8 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
   const [customConc, setCustomConc] = useState(4);
   const [customTopK, setCustomTopK] = useState(5);
   const [customMaxHops, setCustomMaxHops] = useState(2);
+  const [customBypassCache, setCustomBypassCache] = useState(false);
+  const [customUniquePrompts, setCustomUniquePrompts] = useState(false);
   const [customRes, setCustomRes] = useState<CustomBenchResult | null>(null);
   const [customCipPrompt, setCustomCipPrompt] = useState(
     'Compare FY2025 vs FY2026 travel mileage policy and cite the exact RM rates.',
@@ -148,9 +156,12 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
 
   const runIngestBench = async () => {
     setRunning('ingest');
+    setProgressText(`0 / ${ingestSize}`);
     setBenchError(null);
     try {
-      const res = await engine.bulkBenchmarkIngest(ingestSize, 'engineering');
+      const res = await engine.bulkBenchmarkIngest(ingestSize, 'engineering', (done, total) =>
+        setProgressText(`${done} / ${total}`),
+      );
       setIngestRes(res);
       onDataChanged();
       await loadCdc();
@@ -158,6 +169,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
       setBenchError(err instanceof Error ? err.message : 'Bulk ingest failed.');
     } finally {
       setRunning(null);
+      setProgressText('');
     }
   };
 
@@ -287,6 +299,8 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
         tenant: settings.tenant,
         totalQueries: concQueries,
         concurrency: concWorkers,
+        bypassCache: concBypassCache,
+        uniquePrompts: concUniquePrompts,
         onProgress: (done, total) => setProgressText(`${done} / ${total}`),
       });
       setConcRes(res);
@@ -370,6 +384,8 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
         topK: customTopK,
         maxHops: customMaxHops,
         rawPrompts: customPrompts,
+        bypassCache: customBypassCache,
+        uniquePrompts: customUniquePrompts,
         onProgress: (done, total) => setProgressText(`${done} / ${total}`),
       });
       setCustomRes(res);
@@ -445,41 +461,65 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Banner */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-slate-100 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-teal-400">
-            <Gauge size={15} weight="bold" />
-            Isolated Engine Benchmark & Load Lab
+      <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-slate-100 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-teal-400">
+              <Gauge size={15} weight="bold" />
+              Isolated Engine Benchmark & Load Lab
+            </div>
+            <h1 className="mt-1 text-xl font-bold tracking-tight">
+              Live Telemetry & Reproducible Stress Suite
+            </h1>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Active target:{' '}
+              <strong className="text-white font-mono">
+                {stats?.serverVersion ?? settings.mode}
+              </strong>{' '}
+              · Separated from daily Knowledge Hub workflows.
+            </p>
           </div>
-          <h1 className="mt-1 text-xl font-bold tracking-tight">
-            Live Telemetry & Reproducible Stress Suite
-          </h1>
-          <p className="mt-0.5 text-xs text-slate-400">
-            Active target:{' '}
-            <strong className="text-white font-mono">
-              {stats?.serverVersion ?? settings.mode}
-            </strong>{' '}
-            · Separated from daily Knowledge Hub workflows.
-          </p>
+
+          <div className="grid grid-cols-3 gap-3 text-center font-mono tabular-nums">
+            <div className="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2">
+              <div className="text-[10px] text-slate-400">DOCS / VECTORS</div>
+              <div className="text-sm font-bold text-white">
+                {stats?.docCount ?? 0} / {stats?.vectorCount ?? 0}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2">
+              <div className="text-[10px] text-slate-400">GRAPH V / E</div>
+              <div className="text-sm font-bold text-teal-400">
+                {stats?.vertexCount ?? 0} / {stats?.edgeCount ?? 0}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2">
+              <div className="text-[10px] text-slate-400">CDC LATEST LSN</div>
+              <div className="text-sm font-bold text-white">#{stats?.latestLsn ?? 0}</div>
+            </div>
+          </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-3 text-center font-mono tabular-nums">
-          <div className="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2">
-            <div className="text-[10px] text-slate-400">DOCS / VERSIONS</div>
-            <div className="text-sm font-bold text-white">
-              {stats?.docCount ?? 0} / {stats?.versionCount ?? 0}
-            </div>
-          </div>
-          <div className="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2">
-            <div className="text-[10px] text-slate-400">GRAPH V / E</div>
-            <div className="text-sm font-bold text-teal-400">
-              {stats?.vertexCount ?? 0} / {stats?.edgeCount ?? 0}
-            </div>
-          </div>
-          <div className="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2">
-            <div className="text-[10px] text-slate-400">CDC LATEST LSN</div>
-            <div className="text-sm font-bold text-white">#{stats?.latestLsn ?? 0}</div>
-          </div>
+        {/* Execution Architecture Disclosure (Zero-Placebo Transparency) */}
+        <div className="rounded-lg border border-slate-700/80 bg-slate-800/60 px-3.5 py-2.5 text-[11px] text-slate-300 leading-relaxed">
+          <span className="font-mono font-bold text-teal-400 mr-1.5">EXECUTION PATH:</span>
+          {settings.mode === 'tapisaurus' ? (
+            <>
+              <strong>Live TapisaurusDB (Multi-Threaded Rust Tokio):</strong> Bulk Ingest executes
+              atomic 4-model <code className="font-mono text-white">/v1/memory/upsert/batch</code>{' '}
+              (Bitemporal + HNSW + Graph + CDC); GraphRAG, PageRank &amp; Louvain run natively in
+              Rust HNSW + CSR; RLS Audit inspects raw HTTP wire responses for 0% cross-tenant leak.{' '}
+              Vectors use deterministic 128-dim FNV-1a feature-hashing (zero neural dependency).
+            </>
+          ) : (
+            <>
+              <strong>Browser Local-First (Single-Threaded JS + TapirusDB Rust WASM):</strong> SQL
+              transactions, <code>.tapir</code> binary persistence, and SQL:2011 Bitemporal slices
+              execute in <strong>Rust WASM</strong>; GraphRAG BFS, PageRank, and Label Propagation
+              run on single-threaded <strong>JS in-memory indexes</strong> using 128-dim FNV-1a
+              feature-hash vectors. Suite 1 includes full <code>.tapir</code> IndexedDB flush latency.
+            </>
+          )}
         </div>
       </div>
 
@@ -562,26 +602,53 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer"
             >
               <Play size={14} weight="fill" />
-              {running === 'ingest' ? `Ingesting ${ingestSize} docs...` : `Run ${ingestSize}-Doc Ingest`}
+              {running === 'ingest'
+                ? `Ingesting ${progressText || `${ingestSize} docs`}...`
+                : `Run ${ingestSize}-Doc Ingest`}
             </button>
 
             {ingestRes && (
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono tabular-nums pt-1">
-                <div className="rounded-lg bg-teal-50 border border-teal-200 p-2.5">
-                  <div className="text-[10px] text-teal-700">THROUGHPUT</div>
-                  <div className="text-sm font-bold text-teal-900">{ingestRes.docsPerSec} /s</div>
+              <div className="space-y-2 font-mono tabular-nums pt-1">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="rounded-lg bg-teal-50 border border-teal-200 p-2.5">
+                    <div className="text-[10px] text-teal-700">END-TO-END</div>
+                    <div className="text-sm font-bold text-teal-900">{ingestRes.docsPerSec} /s</div>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
+                    <div className="text-[10px] text-slate-500">p50 LATENCY</div>
+                    <div className="text-sm font-bold text-slate-900">{ingestRes.p50Ms} ms</div>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
+                    <div className="text-[10px] text-slate-500">p95 LATENCY</div>
+                    <div className="text-sm font-bold text-slate-900">{ingestRes.p95Ms} ms</div>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
+                    <div className="text-[10px] text-slate-500">p99 LATENCY</div>
+                    <div className="text-sm font-bold text-slate-900">{ingestRes.p99Ms} ms</div>
+                  </div>
                 </div>
-                <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
-                  <div className="text-[10px] text-slate-500">p50 LATENCY</div>
-                  <div className="text-sm font-bold text-slate-900">{ingestRes.p50Ms} ms</div>
-                </div>
-                <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
-                  <div className="text-[10px] text-slate-500">p95 LATENCY</div>
-                  <div className="text-sm font-bold text-slate-900">{ingestRes.p95Ms} ms</div>
-                </div>
-                <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
-                  <div className="text-[10px] text-slate-500">p99 LATENCY</div>
-                  <div className="text-sm font-bold text-slate-900">{ingestRes.p99Ms} ms</div>
+                <div className="text-[11px] text-slate-500 space-y-0.5">
+                  <div>
+                    Total: <strong>{ingestRes.elapsedMs} ms</strong>
+                    {ingestRes.inMemoryMs !== undefined && (
+                      <>
+                        {' '}
+                        · WASM SQL+Index: <strong>{ingestRes.inMemoryMs} ms</strong>
+                      </>
+                    )}
+                    {ingestRes.flushMs !== undefined && (
+                      <>
+                        {' '}
+                        · Durable Flush: <strong>{ingestRes.flushMs} ms</strong>
+                      </>
+                    )}
+                    {ingestRes.tapirBytes ? (
+                      <> ({Math.round(ingestRes.tapirBytes / 1024)} KB .tapir)</>
+                    ) : null}
+                  </div>
+                  {ingestRes.executionPath && (
+                    <div className="text-[10px] text-slate-400">{ingestRes.executionPath}</div>
+                  )}
                 </div>
               </div>
             )}
@@ -676,7 +743,9 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
                   <div className="text-sm font-bold text-teal-700">{microRes.pagerankMs} ms</div>
                 </div>
                 <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5">
-                  <div className="text-[10px] text-slate-500">LOUVAIN</div>
+                  <div className="text-[10px] text-slate-500">
+                    {settings.mode === 'tapisaurus' ? 'LOUVAIN (RUST CSR)' : 'LABEL PROP (JS)'}
+                  </div>
                   <div className="text-sm font-bold text-teal-700">{microRes.louvainMs} ms</div>
                 </div>
               </div>
@@ -788,6 +857,27 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={concBypassCache}
+                  onChange={(e) => setConcBypassCache(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-600"
+                />
+                Bypass Client Cache (Cold Server Fetch)
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={concUniquePrompts}
+                  onChange={(e) => setConcUniquePrompts(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-600"
+                />
+                Unique Query Variants
+              </label>
+            </div>
+
             <button
               type="button"
               disabled={running !== null}
@@ -824,7 +914,9 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
                   Wall-clock: <strong>{concRes.wallClockMs} ms</strong> · Errors:{' '}
                   <strong className={concRes.errors === 0 ? 'text-teal-700' : 'text-rose-700'}>
                     {concRes.errors}
-                  </strong>
+                  </strong>{' '}
+                  · {concRes.bypassCache ? 'Cold Fetch' : 'Warm Hydration'} ·{' '}
+                  {concRes.uniquePrompts ? 'Unique Prompts' : '5 Rotating Prompts'}
                 </div>
               </div>
             )}
@@ -1001,10 +1093,14 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
             <div>
               <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
                 <ShieldCheck size={16} className="text-teal-600" />
-                8. RLS Tenant Isolation Security Audit
+                {settings.mode === 'tapisaurus'
+                  ? '8. Server-Side RLS Wire Isolation Audit'
+                  : '8. Local Workspace Scope Isolation Audit'}
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Injects a secret canary into Tenant Alpha and verifies 0% cross-tenant leakage across Vault, GraphRAG, and Bitemporal slices.
+                {settings.mode === 'tapisaurus'
+                  ? 'Injects a canary into Tenant Alpha and verifies raw HTTP wire responses from Rust (Bitemporal, GraphRAG, and 403 Write-Spoof rejection) leak 0 bytes to Tenant Beta.'
+                  : 'Injects a canary into Workspace Alpha and verifies SQL WHERE department = ? & local index scoping isolate Workspace Beta in TapirusDB WASM.'}
               </p>
             </div>
 
@@ -1015,7 +1111,11 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg border border-teal-600 bg-teal-50 px-4 py-2 text-xs font-semibold text-teal-900 hover:bg-teal-100 disabled:opacity-50 cursor-pointer"
             >
               <ShieldCheck size={15} weight="bold" />
-              {running === 'rls-audit' ? 'Probing Cross-Tenant Isolation...' : 'Run RLS Zero-Leak Security Suite'}
+              {running === 'rls-audit'
+                ? 'Probing Isolation...'
+                : settings.mode === 'tapisaurus'
+                  ? 'Run Server Wire RLS Security Suite'
+                  : 'Run Local Workspace Scope Audit'}
             </button>
 
             {rlsAuditRes && (
@@ -1146,6 +1246,27 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
                 </div>
               </div>
 
+              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={customBypassCache}
+                    onChange={(e) => setCustomBypassCache(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-600"
+                  />
+                  Bypass Client Cache (Cold Server Fetch)
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={customUniquePrompts}
+                    onChange={(e) => setCustomUniquePrompts(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-600"
+                  />
+                  Unique Query Variants
+                </label>
+              </div>
+
               <button
                 type="button"
                 disabled={running !== null}
@@ -1179,7 +1300,9 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
                     </div>
                   </div>
                   <div className="text-[11px] text-slate-600 truncate">
-                    Top Hit #1: <strong>{customRes.topHitTitle}</strong>
+                    Top Hit #1: <strong>{customRes.topHitTitle}</strong> ·{' '}
+                    {customRes.bypassCache ? 'Cold Fetch' : 'Warm Hydration'} ·{' '}
+                    {customRes.uniquePrompts ? 'Unique Prompts' : 'Rotated Prompts'}
                   </div>
                 </div>
               )}
@@ -1273,7 +1396,7 @@ export const OpsLabView: React.FC<OpsLabViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-bold text-slate-900">
-              Durable CDC Consumer Groups &amp; WAL Stream (v0.5.0)
+              Durable CDC Consumer Groups &amp; WAL Stream (v0.5.1+)
             </h2>
             <p className="text-xs text-slate-500">
               Inspect strictly ordered mutation LSNs, per-group lag, and commit checkpoints.

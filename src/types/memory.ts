@@ -173,7 +173,7 @@ export interface MemoryEngine {
   getDocument(id: string): Promise<KnowledgeDocument | null>;
   upsertDocument(input: UpsertDocInput): Promise<BitemporalVersionRecord>;
   deleteDocument(id: string): Promise<void>;
-  getHistory(docId: string): Promise<BitemporalVersionRecord[]>;
+  getHistory(docId: string, tenant?: TenantFilter): Promise<BitemporalVersionRecord[]>;
   queryBitemporal(query: BitemporalSliceQuery): Promise<{
     versions: BitemporalVersionRecord[];
     elapsedMs: number;
@@ -186,6 +186,7 @@ export interface MemoryEngine {
     maxHops?: number;
     asOfSystemTime?: string;
     asOfValidTime?: string;
+    bypassCache?: boolean;
   }): Promise<GraphRagQueryResult>;
   getGraph(tenant?: TenantFilter): Promise<GraphSnapshot>;
   runGraphAnalytics(params: {
@@ -200,13 +201,33 @@ export interface MemoryEngine {
     ackedLsn: number;
     lag: number;
   }>;
-  bulkBenchmarkIngest(count: number, tenant?: DepartmentId): Promise<{
+  bulkBenchmarkIngest(
+    count: number,
+    tenant?: DepartmentId,
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{
     count: number;
     elapsedMs: number;
     docsPerSec: number;
     p50Ms: number;
     p95Ms: number;
     p99Ms: number;
+    inMemoryMs?: number;
+    flushMs?: number;
+    tapirBytes?: number;
+    executionPath?: string;
+  }>;
+  verifyServerRlsRaw?(params: {
+    docId: string;
+    canaryToken: string;
+    tenantAlpha: string;
+    tenantBeta: string;
+  }): Promise<{
+    bitemporalWireClean: boolean;
+    historyWireClean: boolean;
+    graphRagWireClean: boolean;
+    writeSpoofBlocked: boolean;
+    details: Record<string, string>;
   }>;
   exportSnapshot?(): Promise<string>;
   importSnapshot?(json: string): Promise<number>;

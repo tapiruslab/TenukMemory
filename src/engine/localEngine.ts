@@ -541,9 +541,12 @@ export class LocalMemoryEngine implements MemoryEngine {
     }
   }
 
-  async getHistory(docId: string): Promise<BitemporalVersionRecord[]> {
+  async getHistory(docId: string, tenant: TenantFilter = 'all'): Promise<BitemporalVersionRecord[]> {
     await this.init();
-    return [...(this.versionIndexByDoc.get(docId) ?? [])].sort((a, b) => a.version - b.version);
+    const chain = this.versionIndexByDoc.get(docId) ?? [];
+    const filtered =
+      tenant === 'all' ? chain : chain.filter((v) => v.document.department === tenant);
+    return [...filtered].sort((a, b) => a.version - b.version);
   }
 
   async queryBitemporal(query: BitemporalSliceQuery): Promise<{
@@ -1077,13 +1080,21 @@ export class LocalMemoryEngine implements MemoryEngine {
     return { polled, ackedLsn, lag: state.lag };
   }
 
-  async bulkBenchmarkIngest(count: number, tenant: DepartmentId = 'engineering'): Promise<{
+  async bulkBenchmarkIngest(
+    count: number,
+    tenant: DepartmentId = 'engineering',
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{
     count: number;
     elapsedMs: number;
     docsPerSec: number;
     p50Ms: number;
     p95Ms: number;
     p99Ms: number;
+    inMemoryMs?: number;
+    flushMs?: number;
+    tapirBytes?: number;
+    executionPath?: string;
   }> {
     await this.init();
     const latencies = new Array<number>(count);
@@ -1091,12 +1102,14 @@ export class LocalMemoryEngine implements MemoryEngine {
     const projects = ['#ProjectTenuk', '#FinOps2026', '#Compliance2026', '#ZeroLeakAI', '#PeopleOps'];
     const systems = ['SYS:TapisaurusDB', 'SYS:Cipanion', 'SYS:TenukERP', 'SYS:CloudflareWorkers'];
     const batchTag = Date.now().toString(36);
+    const wallStart = performance.now();
     let computeMs = 0;
+    let batchStartIdx = 0;
+    let batchT0 = performance.now();
     let pendingVersions: BitemporalVersionRecord[] = [];
     let pendingCdc: CdcRecord[] = [];
 
     for (let i = 0; i < count; i++) {
-      const t0 = performance.now();
       const author = authors[i % authors.length];
       const project = projects[i % projects.length];
       const system = systems[i % systems.length];
@@ -1119,38 +1132,52 @@ export class LocalMemoryEngine implements MemoryEngine {
         pendingCdc.push(this.cdcRecords[this.cdcRecords.length - 1]);
       }
 
-      // Commit real Rust TapirusWasm SQL transaction every 200 docs and yield to main thread
+      // Commit real Rust TapirusWasm SQL transaction every 200 docs and amortize exact batch cost
       if ((i + 1) % 200 === 0 || i + 1 === count) {
         if (this.wasmStore.isReady && pendingVersions.length > 0) {
           this.wasmStore.recordBatchInsert(pendingVersions, pendingCdc);
           pendingVersions = [];
           pendingCdc = [];
         }
-        const dt = performance.now() - t0;
-        latencies[i] = dt;
-        computeMs += dt;
+        const batchDt = performance.now() - batchT0;
+        const batchCount = i - batchStartIdx + 1;
+        const perDoc = batchDt / batchCount;
+        for (let k = batchStartIdx; k <= i; k++) {
+          latencies[k] = perDoc;
+        }
+        computeMs += batchDt;
+        onProgress?.(i + 1, count);
         await yieldToMainThread();
-      } else {
-        const dt = performance.now() - t0;
-        latencies[i] = dt;
-        computeMs += dt;
+        batchStartIdx = i + 1;
+        batchT0 = performance.now();
       }
     }
 
+    const flushT0 = performance.now();
+    let tapirBytes = 0;
     if (this.wasmStore.isReady) {
-      await this.wasmStore.flushNow();
+      const flushed = await this.wasmStore.flushNow();
+      tapirBytes = flushed?.byteLength ?? 0;
     } else {
       await this.persist();
     }
+    const flushMs = performance.now() - flushT0;
+    const totalDurableMs = Math.max(0.01, performance.now() - wallStart);
     latencies.sort((a, b) => a - b);
 
     return {
       count,
-      elapsedMs: Number(computeMs.toFixed(2)),
-      docsPerSec: Number(((count / Math.max(computeMs, 0.01)) * 1000).toFixed(1)),
+      elapsedMs: Number(totalDurableMs.toFixed(2)),
+      docsPerSec: Number(((count / totalDurableMs) * 1000).toFixed(1)),
       p50Ms: Number(percentile(latencies, 50).toFixed(3)),
       p95Ms: Number(percentile(latencies, 95).toFixed(3)),
       p99Ms: Number(percentile(latencies, 99).toFixed(3)),
+      inMemoryMs: Number(computeMs.toFixed(2)),
+      flushMs: Number(flushMs.toFixed(2)),
+      tapirBytes,
+      executionPath: this.wasmStore.isReady
+        ? 'TapirusDB Rust WASM SQL (.tapir) + IndexedDB Durable Flush + JS Hybrid Index'
+        : 'JS Memory + IndexedDB Durable Flush',
     };
   }
 

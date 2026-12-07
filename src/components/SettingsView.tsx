@@ -55,7 +55,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         apply(next);
         setDbProbe({
           ok: true,
-          msg: `Authenticated as ${dbUser} (${res.role ?? 'Admin'}) & switched to Live TapisaurusDB v0.5.0!`,
+          msg: `Authenticated as ${dbUser} (${res.role ?? 'Admin'}) & switched to Live TapisaurusDB v0.5.1+!`,
         });
       } else {
         setDbProbe({ ok: false, msg: res.error || 'Authentication failed' });
@@ -171,7 +171,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           Engine & AI Connections
         </h1>
         <p className="text-xs text-slate-500 mt-0.5">
-          Switch seamlessly between zero-cost Browser Local-First mode, Live TapisaurusDB v0.5.0,
+          Switch seamlessly between zero-cost Browser Local-First mode, Live TapisaurusDB v0.5.1+,
           Cloudflare Workers AI, and local/tunneled Cipanion inference.
         </p>
       </div>

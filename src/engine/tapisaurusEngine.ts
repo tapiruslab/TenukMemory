@@ -209,16 +209,25 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       this.supportsTenantHeader = false;
     }
 
-    // 1. Enable SQL:2011 Bitemporal versioning on tenuk_docs
+  // 1. Enable SQL:2011 Bitemporal versioning on tenuk_docs
     await this.request('POST', `/v1/bitemporal/${COLLECTION}/enable`);
+
+    // 1b. Register real server-side Row-Level Security policy on tenuk_docs
+    await this.request('POST', '/v1/admin/rls', {
+      collection: COLLECTION,
+      tenant_field: 'department',
+      enforce_on_read: true,
+      enforce_on_write: true,
+      admin_bypass: true,
+    }).catch(() => undefined);
 
     // 2. Ensure 128-dim HNSW vector index exists
     try {
-      const list = await this.request<{ indexes?: Array<{ name?: string }> }>(
-        'GET',
-        '/v1/vector/indexes',
-      );
-      const exists = Array.isArray(list.indexes) && list.indexes.some((i) => i.name === VECTOR_INDEX);
+      const listRes = await this.request<
+        Array<{ name?: string }> | { indexes?: Array<{ name?: string }> }
+      >('GET', '/v1/vector/indexes');
+      const indexes = Array.isArray(listRes) ? listRes : (listRes.indexes ?? []);
+      const exists = indexes.some((i) => i.name === VECTOR_INDEX);
       if (!exists) {
         await this.request('POST', '/v1/vector/index', {
           name: VECTOR_INDEX,
@@ -251,7 +260,7 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
 
   async getStats(_tenant: TenantFilter = 'all'): Promise<EngineStats> {
     // O(1) server stats calls (all execute in 0ms on Rust without downloading 5,000+ docs!)
-    const [colStats, gStats, cdc] = await Promise.all([
+    const [colStats, gStats, cdc, vecList] = await Promise.all([
       this.request<{ document_count?: number }>('GET', `/v1/collections/${COLLECTION}/stats`).catch(
         () => ({ document_count: 0 }),
       ),
@@ -262,8 +271,14 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       this.request<{ latest_lsn?: number }>('GET', '/v1/cdc/groups').catch(() => ({
         latest_lsn: 0,
       })),
+      this.request<
+        | Array<{ name?: string; total_vectors?: number }>
+        | { indexes?: Array<{ name?: string; total_vectors?: number }> }
+      >('GET', '/v1/vector/indexes').catch(() => []),
     ]);
 
+    const indexes = Array.isArray(vecList) ? vecList : (vecList.indexes ?? []);
+    const targetVec = indexes.find((idx) => idx.name === VECTOR_INDEX);
     const docCount = colStats.document_count ?? 0;
     return {
       mode: 'tapisaurus',
@@ -273,7 +288,7 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       versionCount: Math.max(docCount, cdc.latest_lsn ?? docCount),
       vertexCount: gStats.vertices ?? 0,
       edgeCount: gStats.edges ?? 0,
-      vectorCount: docCount,
+      vectorCount: targetVec?.total_vectors ?? 0,
       latestLsn: cdc.latest_lsn ?? 0,
     };
   }
@@ -296,13 +311,17 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async getDocument(id: string): Promise<KnowledgeDocument | null> {
-    const cached = this.docCache.get(id);
-    if (cached) return cached;
-    const hist = await this.getHistory(id);
+  async getDocument(id: string, tenant?: TenantFilter, bypassCache = false): Promise<KnowledgeDocument | null> {
+    if (!bypassCache) {
+      const cached = this.docCache.get(id);
+      if (cached) return cached;
+    }
+    const hist = await this.getHistory(id, tenant);
     const latest = hist[hist.length - 1];
     if (!latest || latest.deleted) return null;
-    this.docCache.set(id, latest.document);
+    if (!bypassCache) {
+      this.docCache.set(id, latest.document);
+    }
     return latest.document;
   }
 
@@ -445,10 +464,12 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     );
   }
 
-  async getHistory(docId: string): Promise<BitemporalVersionRecord[]> {
+  async getHistory(docId: string, tenant?: TenantFilter): Promise<BitemporalVersionRecord[]> {
     const res = await this.request<{ versions?: RawBitemporalVersion[] }>(
       'GET',
       `/v1/bitemporal/${COLLECTION}/history/${encodeURIComponent(docId)}`,
+      undefined,
+      tenant,
     );
     return (res.versions ?? []).map(mapVersion).sort((a, b) => a.version - b.version);
   }
@@ -504,7 +525,7 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
 
   /**
    * Direct Single-Pass Rust HNSW + CSR GraphRAG (`POST /v1/graph/rag`).
-   * Executes in <1ms on TapisaurusDB v0.5.0 without ever scanning or downloading full collections!
+   * Executes in <1ms on TapisaurusDB v0.5.1+ with server-side X-Tenant-Id RLS enforcement.
    */
   async graphRagSearch(params: {
     query: string;
@@ -513,6 +534,7 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     maxHops?: number;
     asOfSystemTime?: string;
     asOfValidTime?: string;
+    bypassCache?: boolean;
   }): Promise<GraphRagQueryResult> {
     const t0 = performance.now();
     const tenant = params.tenant ?? 'all';
@@ -520,7 +542,7 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
     const maxHops = params.maxHops ?? 2;
     const qVec = computeLocalEmbedding(params.query);
 
-    // 1. Single-pass Rust HNSW + CSR k-hop BFS query (0 ms server execution!)
+    // 1. Single-pass Rust HNSW + CSR k-hop BFS query with server-side RLS
     const rag = await this.request<{
       nodes?: Array<{
         id: string;
@@ -531,13 +553,20 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
         hybrid_score: number;
       }>;
       prompt_context?: string;
-    }>('POST', '/v1/graph/rag', {
-      index_name: VECTOR_INDEX,
-      query_vector: qVec,
-      top_seeds: 3,
-      max_hops: maxHops,
-      alpha: 0.65,
-    });
+    }>(
+      'POST',
+      '/v1/graph/rag',
+      {
+        index_name: VECTOR_INDEX,
+        query_vector: qVec,
+        top_seeds: 3,
+        max_hops: maxHops,
+        alpha: 0.65,
+        collection: COLLECTION,
+        tenant_field: 'department',
+      },
+      tenant,
+    );
 
     const ragNodes = rag.nodes ?? [];
     const traversedNodes: GraphVertex[] = [];
@@ -570,7 +599,7 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       temporalMap = new Map(slice.versions.map((v) => [v.docId, v.document]));
     }
 
-    // 2. Hydrate ONLY Top-K matched document IDs (cached in-memory after first hit)
+    // 2. Hydrate Top-K matched document IDs (optional bypassCache for cold server hydration)
     const topCandidates = matchedDocNodes.slice(0, topK * 2);
     const hits: GraphRagHit[] = [];
 
@@ -580,10 +609,12 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
 
       if (temporalMap) {
         doc = temporalMap.get(docId) ?? null;
+      } else if (params.bypassCache) {
+        doc = await this.getDocument(docId, tenant, true);
       } else {
         doc = this.docCache.get(docId) ?? null;
         if (!doc) {
-          doc = await this.getDocument(docId);
+          doc = await this.getDocument(docId, tenant, false);
         }
       }
 
@@ -837,47 +868,143 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
   }
 
   /**
-   * High-throughput Rust Bulk Import (`POST /v1/collections/tenuk_docs/import`)
-   * in atomic batches of 250 documents per HTTP roundtrip.
+   * Real 4-Model Rust Bulk Upsert (`POST /v1/memory/upsert/batch`) in atomic batches of 50:
+   * writes SQL:2011 Bitemporal + Collection + Durable CDC WAL + 128-dim HNSW Vector + Knowledge Graph.
+   * Falls back to collection-only import strictly if connecting to legacy v0.5.0.
    */
-  async bulkBenchmarkIngest(count: number, tenant: DepartmentId = 'engineering'): Promise<{
+  async bulkBenchmarkIngest(
+    count: number,
+    tenant: DepartmentId = 'engineering',
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{
     count: number;
     elapsedMs: number;
     docsPerSec: number;
     p50Ms: number;
     p95Ms: number;
     p99Ms: number;
+    inMemoryMs?: number;
+    flushMs?: number;
+    tapirBytes?: number;
+    executionPath?: string;
   }> {
-    const batchSize = 250;
     const perDocLatencies: number[] = [];
+    const authors = ['Ahmad Faiz', 'Daniel Lim', 'Siti Farhana', 'Nurul Aina', 'Hafiz Rahman'];
+    const projects = ['#ProjectTenuk', '#FinOps2026', '#Compliance2026', '#ZeroLeakAI', '#PeopleOps'];
+    const systems = ['SYS:TapisaurusDB', 'SYS:Cipanion', 'SYS:TenukERP', 'SYS:CloudflareWorkers'];
     const batchTag = Date.now().toString(36);
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const tStart = performance.now();
+
+    let usedUnifiedBatch = this.supportsUnifiedMemory !== false;
+    const batchSize = usedUnifiedBatch ? 50 : 250;
 
     for (let offset = 0; offset < count; offset += batchSize) {
       const n = Math.min(batchSize, count - offset);
-      const documents = new Array<Record<string, unknown>>(n);
-      for (let j = 0; j < n; j++) {
-        const idx = offset + j;
-        documents[j] = {
-          _id: `live-bench-${batchTag}-${idx}`,
-          title: `Live Server Telemetry Note #${idx + 1}`,
-          department: tenant,
-          category: 'Runbook',
-          author: 'Ahmad Faiz',
-          tags: ['benchmark', tenant],
-          content: `Live TapisaurusDB v0.5.0 bulk ingest document #${idx + 1} for #ProjectTenuk and SYS:TapisaurusDB.`,
-          validFrom: '2026-06-01',
-          validTo: '9999-12-31',
-          updatedAt: nowIso,
-        };
+      const t0 = performance.now();
+
+      if (usedUnifiedBatch) {
+        const items: Array<Record<string, unknown>> = new Array(n);
+        for (let j = 0; j < n; j++) {
+          const idx = offset + j;
+          const docId = `live-bench-${batchTag}-${idx}`;
+          const author = authors[idx % authors.length];
+          const project = projects[idx % projects.length];
+          const system = systems[idx % systems.length];
+          const docPayload = {
+            title: `Live Server Telemetry Memo #${idx + 1}`,
+            department: tenant,
+            category: idx % 3 === 0 ? 'Architecture' : idx % 3 === 1 ? 'Runbook' : 'Decision',
+            author,
+            tags: ['benchmark', tenant, project.slice(1).toLowerCase()],
+            content: `Live 4-model TapisaurusDB ingest #${idx + 1} authored by @${author.replace(' ', '.')} under ${project} governing ${system}.`,
+            validFrom: '2026-06-01',
+            validTo: '9999-12-31',
+            updatedAt: nowIso,
+          };
+          const tempDoc: KnowledgeDocument = {
+            id: docId,
+            ...(docPayload as Omit<KnowledgeDocument, 'id' | 'summary' | 'version'>),
+            summary: docPayload.content.slice(0, 140),
+            category: docPayload.category as DocCategory,
+            version: 1,
+          };
+          const vec = computeLocalEmbedding(
+            `${tempDoc.title} ${tempDoc.department} ${tempDoc.tags.join(' ')} ${tempDoc.content}`,
+          );
+          const { vertices, edges } = extractEntitiesFromDocument(tempDoc);
+          items[j] = {
+            collection: COLLECTION,
+            id: docId,
+            document: docPayload,
+            sys_ts: nowMs,
+            valid_from: '2026-06-01',
+            valid_to: '9999-12-31',
+            vector_index: VECTOR_INDEX,
+            vector_id: `doc:${docId}`,
+            embedding: vec,
+            vertices: vertices.map((v) => ({
+              id: v.id,
+              label: v.label,
+              properties: { kind: v.kind, department: v.department, ...(v.properties ?? {}) },
+              overwrite: v.kind === 'document',
+            })),
+            edges: edges.map((e) => ({
+              from: e.from,
+              to: e.to,
+              relation: e.relation,
+              weight: e.weight,
+            })),
+          };
+        }
+
+        try {
+          await this.request('POST', '/v1/memory/upsert/batch', { items }, tenant);
+          this.supportsUnifiedMemory = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('404') || msg.includes('405')) {
+            this.supportsUnifiedMemory = false;
+            usedUnifiedBatch = false;
+            const legacyDocs = items.map((it) => ({
+              _id: it.id,
+              ...(it.document as Record<string, unknown>),
+            }));
+            await this.request(
+              'POST',
+              `/v1/collections/${COLLECTION}/import`,
+              { documents: legacyDocs },
+              tenant,
+            );
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        const documents = new Array<Record<string, unknown>>(n);
+        for (let j = 0; j < n; j++) {
+          const idx = offset + j;
+          documents[j] = {
+            _id: `live-bench-${batchTag}-${idx}`,
+            title: `Live Server Telemetry Note #${idx + 1}`,
+            department: tenant,
+            category: 'Runbook',
+            author: 'Ahmad Faiz',
+            tags: ['benchmark', tenant],
+            content: `Legacy collection import #${idx + 1} for #ProjectTenuk.`,
+            validFrom: '2026-06-01',
+            validTo: '9999-12-31',
+            updatedAt: nowIso,
+          };
+        }
+        await this.request('POST', `/v1/collections/${COLLECTION}/import`, { documents }, tenant);
       }
 
-      const t0 = performance.now();
-      await this.request('POST', `/v1/collections/${COLLECTION}/import`, { documents }, tenant);
       const batchMs = performance.now() - t0;
       const amortizedMs = batchMs / n;
       for (let j = 0; j < n; j++) perDocLatencies.push(amortizedMs);
+      onProgress?.(Math.min(count, offset + n), count);
     }
 
     const elapsedMs = performance.now() - tStart;
@@ -890,6 +1017,134 @@ export class TapisaurusMemoryEngine implements MemoryEngine {
       p50Ms: Number(percentile(perDocLatencies, 50).toFixed(3)),
       p95Ms: Number(percentile(perDocLatencies, 95).toFixed(3)),
       p99Ms: Number(percentile(perDocLatencies, 99).toFixed(3)),
+      executionPath: usedUnifiedBatch
+        ? 'Rust 4-Model Atomic Batch (/v1/memory/upsert/batch: Bitemporal + HNSW + Graph + CDC)'
+        : 'Legacy Collection-Only Import (v0.5.0 fallback — no Vector/Graph)',
+    };
+  }
+
+  /**
+   * Wire-level verification of real server-side RLS enforcement by inspecting raw HTTP response
+   * payloads from Rust (proving zero cross-tenant bytes ever cross the network).
+   */
+  async verifyServerRlsRaw(params: {
+    docId: string;
+    canaryToken: string;
+    tenantAlpha: string;
+    tenantBeta: string;
+  }): Promise<{
+    bitemporalWireClean: boolean;
+    historyWireClean: boolean;
+    graphRagWireClean: boolean;
+    writeSpoofBlocked: boolean;
+    details: Record<string, string>;
+  }> {
+    const { docId, canaryToken, tenantAlpha, tenantBeta } = params;
+
+    // Ensure policy is registered
+    await this.request('POST', '/v1/admin/rls', {
+      collection: COLLECTION,
+      tenant_field: 'department',
+      enforce_on_read: true,
+      enforce_on_write: true,
+      admin_bypass: true,
+    }).catch(() => undefined);
+
+    const makeHeaders = (t: string): Record<string, string> => {
+      const h: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Tenant-Id': t,
+      };
+      if (this.token) h['Authorization'] = `Bearer ${this.token}`;
+      return h;
+    };
+
+    // 1. Raw HTTP Bitemporal slice as Tenant Beta
+    const btRes = await fetch(`${this.baseUrl}/v1/bitemporal/${COLLECTION}/query`, {
+      method: 'POST',
+      headers: makeHeaders(tenantBeta),
+      body: JSON.stringify({ system_time: { all: true }, valid_time: { as_of: '2026-06-01' } }),
+    });
+    const btText = await btRes.text();
+    const btJson = JSON.parse(btText) as ApiEnvelope<{ rls_enforced?: boolean; count?: number }>;
+    const bitemporalWireClean =
+      btRes.ok &&
+      Boolean(btJson.data?.rls_enforced) &&
+      !btText.includes(canaryToken) &&
+      !btText.includes(docId);
+
+    // 2. Raw HTTP Bitemporal history as Tenant Beta
+    const histRes = await fetch(
+      `${this.baseUrl}/v1/bitemporal/${COLLECTION}/history/${encodeURIComponent(docId)}`,
+      {
+        method: 'GET',
+        headers: makeHeaders(tenantBeta),
+      },
+    );
+    const histText = await histRes.text();
+    const histJson = JSON.parse(histText) as ApiEnvelope<{
+      rls_enforced?: boolean;
+      version_count?: number;
+    }>;
+    const historyWireClean =
+      histRes.ok &&
+      Boolean(histJson.data?.rls_enforced) &&
+      (histJson.data?.version_count ?? -1) === 0 &&
+      !histText.includes(canaryToken);
+
+    // 3. Raw HTTP GraphRAG as Tenant Beta (querying exact canary vector!)
+    const qVec = computeLocalEmbedding(
+      `Confidential Alpha Canary ${canaryToken} Classified Payroll Directive`,
+    );
+    const ragRes = await fetch(`${this.baseUrl}/v1/graph/rag`, {
+      method: 'POST',
+      headers: makeHeaders(tenantBeta),
+      body: JSON.stringify({
+        index_name: VECTOR_INDEX,
+        query_vector: qVec,
+        top_seeds: 5,
+        max_hops: 2,
+        alpha: 0.65,
+        collection: COLLECTION,
+        tenant_field: 'department',
+      }),
+    });
+    const ragText = await ragRes.text();
+    const ragJson = JSON.parse(ragText) as ApiEnvelope<{ rls_enforced?: boolean; nodes?: unknown[] }>;
+    const graphRagWireClean =
+      ragRes.ok &&
+      Boolean(ragJson.data?.rls_enforced) &&
+      !ragText.includes(canaryToken) &&
+      !ragText.includes(docId);
+
+    // 4. Write spoof attempt: Tenant Beta header trying to write department: tenantAlpha -> must HTTP 403
+    const spoofRes = await fetch(`${this.baseUrl}/v1/memory/upsert`, {
+      method: 'POST',
+      headers: makeHeaders(tenantBeta),
+      body: JSON.stringify({
+        collection: COLLECTION,
+        id: docId,
+        document: {
+          title: 'Spoof attempt',
+          department: tenantAlpha,
+          content: 'Unauthorized overwrite test',
+        },
+      }),
+    });
+    const spoofText = await spoofRes.text();
+    const writeSpoofBlocked = spoofRes.status === 403;
+
+    return {
+      bitemporalWireClean,
+      historyWireClean,
+      graphRagWireClean,
+      writeSpoofBlocked,
+      details: {
+        bitemporal: `HTTP ${btRes.status}, rls_enforced=${String(btJson.data?.rls_enforced)}, versions=${String(btJson.data?.count ?? 0)}, wireBytes=${btText.length}`,
+        history: `HTTP ${histRes.status}, rls_enforced=${String(histJson.data?.rls_enforced)}, version_count=${String(histJson.data?.version_count ?? 0)}`,
+        graphRag: `HTTP ${ragRes.status}, rls_enforced=${String(ragJson.data?.rls_enforced)}, nodes=${String(ragJson.data?.nodes?.length ?? 0)}, wireBytes=${ragText.length}`,
+        writeSpoof: `HTTP ${spoofRes.status} (${spoofText.slice(0, 120)})`,
+      },
     };
   }
 }

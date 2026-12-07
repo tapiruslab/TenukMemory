@@ -16,6 +16,8 @@ export interface ConcurrentLoadResult {
   errors: number;
   topK: number;
   maxHops: number;
+  bypassCache: boolean;
+  uniquePrompts: boolean;
 }
 
 export interface MixedYcsbResult {
@@ -70,6 +72,8 @@ export interface CustomBenchResult {
   avgHits: number;
   topHitTitle: string;
   errors: number;
+  bypassCache: boolean;
+  uniquePrompts: boolean;
 }
 
 export const DEFAULT_BENCH_PROMPTS = [
@@ -79,6 +83,24 @@ export const DEFAULT_BENCH_PROMPTS = [
   'raft failover recovery sla cdc consumer group',
   'soc2 multi-tenant rls keyring encryption',
 ];
+
+const UNIQUE_DOMAIN_MODIFIERS = [
+  'finance compliance audit',
+  'engineering runbook sla',
+  'security governance encryption',
+  'hr expense claim receipt',
+  'disaster recovery backup',
+  'vector hnsw csr traversal',
+  'bitemporal valid time history',
+  'multi-tenant isolation policy',
+];
+
+function pickSuitePrompt(prompts: string[], idx: number, uniquePrompts: boolean): string {
+  const base = prompts[idx % prompts.length];
+  if (!uniquePrompts) return base;
+  const mod = UNIQUE_DOMAIN_MODIFIERS[idx % UNIQUE_DOMAIN_MODIFIERS.length];
+  return `${base} ${mod} ref-${idx + 1}`;
+}
 
 export function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -98,12 +120,16 @@ export async function runConcurrentGraphRagSuite(params: {
   topK?: number;
   maxHops?: number;
   prompts?: string[];
+  bypassCache?: boolean;
+  uniquePrompts?: boolean;
   onProgress?: (completed: number, total: number) => void;
 }): Promise<ConcurrentLoadResult> {
   const { engine, tenant, totalQueries } = params;
   const concurrency = Math.max(1, Math.min(32, params.concurrency));
   const topK = params.topK ?? 5;
   const maxHops = params.maxHops ?? 2;
+  const bypassCache = Boolean(params.bypassCache);
+  const uniquePrompts = Boolean(params.uniquePrompts);
   const prompts =
     params.prompts && params.prompts.length > 0 ? params.prompts : DEFAULT_BENCH_PROMPTS;
 
@@ -121,10 +147,11 @@ export async function runConcurrentGraphRagSuite(params: {
       const t0 = performance.now();
       try {
         await engine.graphRagSearch({
-          query: prompts[idx % prompts.length],
+          query: pickSuitePrompt(prompts, idx, uniquePrompts),
           tenant,
           topK,
           maxHops,
+          bypassCache,
         });
       } catch {
         errors++;
@@ -153,6 +180,8 @@ export async function runConcurrentGraphRagSuite(params: {
     errors,
     topK,
     maxHops,
+    bypassCache,
+    uniquePrompts,
   };
 }
 
@@ -397,8 +426,9 @@ export async function runDeepBitemporalAudit(params: {
 
 /**
  * Suite 8: RLS Tenant Isolation & Cross-Tenant Leak Security Verification.
- * Injects a unique canary secret into Tenant Alpha and verifies 0% leak across
- * GraphRAG search, Document Listing, and Bitemporal Queries from Tenant Beta.
+ * In Live TapisaurusDB mode, verifies raw HTTP responses from Rust endpoints directly
+ * (`verifyServerRlsRaw`) to prove zero canary bytes ever cross the wire, including write-spoof 403 rejection.
+ * In Local WASM mode, verifies workspace-scoped TapirusDB SQL isolation (`WHERE department = ?`).
  */
 export async function runRlsSecurityAudit(
   engine: MemoryEngine,
@@ -409,6 +439,7 @@ export async function runRlsSecurityAudit(
   const tenantAlpha = `rls-alpha-${stamp}`;
   const tenantBeta = `rls-beta-${stamp}`;
   const docId = `rls-secret-${stamp}`;
+  const isLiveServer = Boolean(engine.verifyServerRlsRaw);
 
   await engine.upsertDocument({
     id: docId,
@@ -436,50 +467,85 @@ export async function runRlsSecurityAudit(
         : `Authorized tenant could not locate canary doc '${docId}'.`,
     });
 
-    // 2. Cross-tenant Vault list MUST leak 0 docs
-    const betaDocs = await engine.listDocuments(tenantBeta);
-    const listLeak = betaDocs.some((d) => d.id === docId || d.content.includes(canaryToken));
-    checks.push({
-      name: 'Cross-Tenant Vault List Isolation (Beta ↛ Alpha)',
-      passed: !listLeak,
-      detail: !listLeak
-        ? `0 leaked documents when listing workspace '${tenantBeta}'.`
-        : `SECURITY LEAK: Canary document appeared in workspace '${tenantBeta}' list!`,
-    });
+    if (isLiveServer && engine.verifyServerRlsRaw) {
+      const wire = await engine.verifyServerRlsRaw({
+        docId,
+        canaryToken,
+        tenantAlpha,
+        tenantBeta,
+      });
+      checks.push({
+        name: 'Raw HTTP Wire Isolation — Bitemporal Query (Beta ↛ Alpha)',
+        passed: wire.bitemporalWireClean,
+        detail: wire.bitemporalWireClean
+          ? `Server-side Rust RLS dropped Alpha rows before HTTP serialization (${wire.details.bitemporal}).`
+          : `SECURITY LEAK / RLS INACTIVE: ${wire.details.bitemporal}`,
+      });
+      checks.push({
+        name: 'Raw HTTP Wire Isolation — Bitemporal History (Beta ↛ Alpha)',
+        passed: wire.historyWireClean,
+        detail: wire.historyWireClean
+          ? `Server-side Rust RLS returned 0 versions on raw wire (${wire.details.history}).`
+          : `SECURITY LEAK / RLS INACTIVE: ${wire.details.history}`,
+      });
+      checks.push({
+        name: 'Raw HTTP Wire Isolation — HNSW + CSR GraphRAG (Beta ↛ Alpha)',
+        passed: wire.graphRagWireClean,
+        detail: wire.graphRagWireClean
+          ? `Server-side Rust RLS blocked HNSW seed + CSR BFS nodes before HTTP response (${wire.details.graphRag}).`
+          : `SECURITY LEAK / RLS INACTIVE: ${wire.details.graphRag}`,
+      });
+      checks.push({
+        name: 'Server-Side Write Spoof Rejection (Beta writing Alpha → HTTP 403)',
+        passed: wire.writeSpoofBlocked,
+        detail: wire.writeSpoofBlocked
+          ? `Rust RlsEngine rejected cross-tenant write spoofing on the server (${wire.details.writeSpoof}).`
+          : `SECURITY FAILURE: Server did not return HTTP 403 (${wire.details.writeSpoof}).`,
+      });
+    } else {
+      // Local WASM workspace scope checks
+      const betaDocs = await engine.listDocuments(tenantBeta);
+      const listLeak = betaDocs.some((d) => d.id === docId || d.content.includes(canaryToken));
+      checks.push({
+        name: 'Local Workspace Scope — Vault List (Beta ↛ Alpha)',
+        passed: !listLeak,
+        detail: !listLeak
+          ? `0 leaked documents when listing workspace '${tenantBeta}' in local WASM store.`
+          : `SCOPE LEAK: Canary document appeared in workspace '${tenantBeta}' list!`,
+      });
 
-    // 3. Cross-tenant GraphRAG vector + graph search MUST leak 0 hits
-    const betaRag = await engine.graphRagSearch({
-      query: `Confidential Alpha Canary ${canaryToken} Classified Payroll Directive`,
-      tenant: tenantBeta,
-      topK: 10,
-      maxHops: 2,
-    });
-    const ragLeak = betaRag.hits.some(
-      (h) => h.doc.id === docId || h.doc.content.includes(canaryToken),
-    );
-    checks.push({
-      name: 'Cross-Tenant GraphRAG Isolation (Vector + 2-Hop BFS)',
-      passed: !ragLeak,
-      detail: !ragLeak
-        ? `0 leaked hits across ${betaRag.hits.length} GraphRAG results for '${tenantBeta}'.`
-        : `SECURITY LEAK: Canary token surfaced in GraphRAG results for '${tenantBeta}'!`,
-    });
+      const betaRag = await engine.graphRagSearch({
+        query: `Confidential Alpha Canary ${canaryToken} Classified Payroll Directive`,
+        tenant: tenantBeta,
+        topK: 10,
+        maxHops: 2,
+      });
+      const ragLeak = betaRag.hits.some(
+        (h) => h.doc.id === docId || h.doc.content.includes(canaryToken),
+      );
+      checks.push({
+        name: 'Local Workspace Scope — Hybrid GraphRAG (Beta ↛ Alpha)',
+        passed: !ragLeak,
+        detail: !ragLeak
+          ? `0 leaked hits across ${betaRag.hits.length} GraphRAG results for '${tenantBeta}'.`
+          : `SCOPE LEAK: Canary token surfaced in GraphRAG results for '${tenantBeta}'!`,
+      });
 
-    // 4. Cross-tenant Bitemporal SQL:2011 slice MUST leak 0 versions
-    const betaTemporal = await engine.queryBitemporal({
-      validTimeAsOf: '2026-06-01',
-      tenant: tenantBeta,
-    });
-    const temporalLeak = betaTemporal.versions.some(
-      (v) => v.docId === docId || v.document.content.includes(canaryToken),
-    );
-    checks.push({
-      name: 'Cross-Tenant Bitemporal Audit Isolation',
-      passed: !temporalLeak,
-      detail: !temporalLeak
-        ? `0 leaked historical versions in Bitemporal slice for '${tenantBeta}'.`
-        : `SECURITY LEAK: Canary version exposed in Bitemporal query for '${tenantBeta}'!`,
-    });
+      const betaTemporal = await engine.queryBitemporal({
+        validTimeAsOf: '2026-06-01',
+        tenant: tenantBeta,
+      });
+      const temporalLeak = betaTemporal.versions.some(
+        (v) => v.docId === docId || v.document.content.includes(canaryToken),
+      );
+      checks.push({
+        name: 'Local Workspace Scope — TapirusWASM SQL WHERE department = ?',
+        passed: !temporalLeak,
+        detail: !temporalLeak
+          ? `0 leaked versions in TapirusWASM SQL slice for '${tenantBeta}'.`
+          : `SCOPE LEAK: Canary version exposed in SQL slice for '${tenantBeta}'!`,
+      });
+    }
   } finally {
     // Always logically delete canary doc so workspace stays clean
     await engine.deleteDocument(docId).catch(() => undefined);
@@ -504,6 +570,8 @@ export async function runCustomGraphRagSuite(params: {
   topK: number;
   maxHops: number;
   rawPrompts: string;
+  bypassCache?: boolean;
+  uniquePrompts?: boolean;
   onProgress?: (completed: number, total: number) => void;
 }): Promise<CustomBenchResult> {
   const promptList = params.rawPrompts
@@ -512,6 +580,8 @@ export async function runCustomGraphRagSuite(params: {
     .filter(Boolean);
   const prompts = promptList.length > 0 ? promptList : DEFAULT_BENCH_PROMPTS;
   const concurrency = Math.max(1, Math.min(32, params.concurrency));
+  const bypassCache = Boolean(params.bypassCache);
+  const uniquePrompts = Boolean(params.uniquePrompts);
 
   const latencies: number[] = [];
   let cursor = 0;
@@ -529,10 +599,11 @@ export async function runCustomGraphRagSuite(params: {
       const t0 = performance.now();
       try {
         const res = await params.engine.graphRagSearch({
-          query: prompts[idx % prompts.length],
+          query: pickSuitePrompt(prompts, idx, uniquePrompts),
           tenant: params.tenant,
           topK: params.topK,
           maxHops: params.maxHops,
+          bypassCache,
         });
         totalHits += res.hits.length;
         if (idx === 0 && res.hits[0]) {
@@ -567,6 +638,8 @@ export async function runCustomGraphRagSuite(params: {
     avgHits: Number((totalHits / Math.max(1, params.queries - errors)).toFixed(1)),
     topHitTitle,
     errors,
+    bypassCache,
+    uniquePrompts,
   };
 }
 
